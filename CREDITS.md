@@ -72,6 +72,29 @@ is passed off as ours.
   dispute is known — but that history is worth knowing, and it is why the
   dependency is optional and decompression-only.
 
+### discord.py and its pinned dependencies (Discord wake sidecar)
+
+- **discord.py 2.7.1** — MIT License — Copyright (c) 2015-present Rapptz.
+  The Discord Gateway client used by the optional wake sidecar
+  (`docker/discord-bot/`). Runtime-only: installed via hash-pinned wheels
+  (`docker/discord-bot/requirements.txt`) into the sidecar image; no
+  upstream source is vendored into this repository.
+- Its transitive pins travel with it, each under its own license: aiohttp
+  3.14.5 (Apache-2.0 AND MIT), audioop-lts 0.2.2 (PSF-2.0),
+  aiohappyeyeballs 2.7.1 (PSF-2.0), aiosignal 1.4.0 (Apache-2.0),
+  attrs 26.1.0 (MIT), frozenlist 1.8.0 (Apache-2.0), multidict 7.2.1
+  (Apache-2.0), propcache 0.5.4 (Apache-2.0), yarl 1.25.1 (Apache-2.0),
+  idna 3.20 (BSD-3-Clause).
+
+All license texts ship inside the sidecar image: the full project AGPL-3.0
+text as `/usr/share/doc/palwarden-discord-bot/COPYING` (byte-identical to
+this repository's [`LICENSE`](LICENSE), packaged from
+`docker/discord-bot/COPYING`), and each dependency's own license with its
+installed wheel (`site-packages/*.dist-info/licenses/LICENSE*`, or
+`*.dist-info/LICENSE*` where the wheel ships it directly). The inventory is
+mirrored at `docker/discord-bot/NOTICE`, copied into the image under
+`/usr/share/doc/palwarden-discord-bot/`.
+
 ## Trademark
 
 Palworld is a trademark of Pocketpair, Inc. `palwarden` is an unofficial,

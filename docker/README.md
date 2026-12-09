@@ -31,6 +31,12 @@ from `PALWARDEN_MODE` + config:
 | `public-info-watch` | ✅ | — | steam | `PUBLIC_HOSTNAME` |
 | `service-events` (crash watchdog) | ✅ | — | steam | — |
 | `backup-auto` (scheduled backups) | ✅ | — | root | — |
+| `wake-api` (Discord `/wake` daemon) | opt-in¹ | —² | steam | `compose.discord.yaml` overlay |
+
+¹ Enabled only by including `compose.discord.yaml` (`PALWARDEN_WAKE_ENABLED=true`);
+without it there is no listener and no admission state. ² External mode refuses
+to start with wake enabled — the daemon serves only its own container's
+lifecycle. See [Discord `/wake` sidecar](#discord-wake-sidecar-optional).
 
 `backup-auto` is enabled on every embedded boot and is **not** gated on a
 `BACKUP_*` variable: whether a backup actually happens is decided per tick by
@@ -221,6 +227,9 @@ never the public Internet).
 | `palwarden-config-snapshots` | `/opt/palworld/config-snapshots` | Config snapshots / rollback material (embedded) |
 | `palwarden-config-backups` | `/opt/palworld/config-backups` | `Engine.ini` pre-rollback copies (embedded) |
 | `palwarden-ops` | `/var/lib/palwarden-ops` | Idle/knock ops file, knock cooldown, lifecycle state marker (embedded) |
+| `palwarden-wake-socket` | `/run/palwarden-wake` (main RW, `wake-bot` RO) | The Discord `/wake` Unix socket + daemon lock only (overlay opt-in) |
+| `palwarden-wake-secret` | `/run/secrets` (main, RO) | Main's copy of the wake secret (overlay opt-in) |
+| `palwarden-bot-secret` | `/run/secrets` (`wake-bot`, RO) | Bot's copies of the wake secret + Discord token (overlay opt-in) |
 
 `palwarden-backups` is deliberately its own volume and **not** a directory inside
 `palworld-saved`: a backup has to outlive the thing it backs up, and anything left
@@ -364,10 +373,10 @@ docker compose exec palwarden palworld-backups --show-schedule   # what the tick
 validated file to `/var/lib/palwarden-ops/palwarden.env` **only if it is absent**
 (even when every value is a default), and never re-renders it. The browser panel
 ("Idle shutdown & knock wake" on the web UI) owns the file afterwards, and edits
-apply **live** — both helpers re-read the config continuously, so enabling or
-disabling either needs no service or container restart. Defaults: **idle off**
-(`IDLE_TIMEOUT=0`; opt in only after the telemetry page shows healthy empty
-observations), **knock on**.
+apply **live** where the corresponding helper is available. Both idle shutdown
+and UDP knock are **off by default**. Opt in to idle shutdown only after the
+telemetry page shows healthy empty observations. Discord wake disables the UDP
+listener even if the saved knock setting is on; it does not rewrite that setting.
 
 The knock listener binds the **internal** game port (8211/udp — the same port the
 server itself uses; only one of the two ever holds it). `PALWORLD_GAME_PORT`
@@ -395,6 +404,26 @@ To re-seed from `.env`, delete the file and restart:
 docker compose exec palwarden rm /var/lib/palwarden-ops/palwarden.env
 docker compose restart palwarden
 ```
+
+### Discord `/wake` sidecar (optional)
+
+Including `compose.discord.yaml` is the opt-in — a second container
+(`wake-bot`, hash-pinned `discord.py` 2.7.1, uid 10001, read-only rootfs,
+outbound-only on a bot-private bridge) plus the embedded `wake-api` daemon.
+Players in **one configured guild** run a private `/wake` slash command; the
+bot submits one scoped wake request over a dedicated Unix socket, and the
+existing lifecycle-locked `server_wake` job path starts the **stopped game
+service**. It cannot power a host/VM or start a stopped container — the main
+container and control plane must be running.
+
+Setup, secret provisioning (owner-pinned 0600 file copies; the Discord token
+never reaches the main container), command registration, cooldowns, the
+disable/rollback runbook and the offline receipt-recovery procedure are all in
+[`../docs/discord-bot-setup.md`](../docs/discord-bot-setup.md). Two things
+worth knowing here: **recreating the main service restarts the game**, so
+full disable/rollback is planned maintenance (stopping only `wake-bot` is
+not); and **never `down -v`** as a rollback — receipts, quotas and world
+saves live in named volumes.
 
 ### Upgrading and rolling back
 

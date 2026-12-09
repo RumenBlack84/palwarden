@@ -34,6 +34,22 @@ case "$MODE" in
   *) log "Unknown PALWARDEN_MODE='$MODE' (expected 'embedded' or 'external')." >&2; exit 64 ;;
 esac
 
+# --- optional Discord wake (spec C3) -----------------------------------------
+# Disabled by default: nothing here runs, no daemon, no listener, no
+# admission state. Enabling is explicit AND embedded-only: the wake daemon
+# serves the LOCAL lifecycle of this container, so external mode + enabled
+# is a contradiction and fails the boot visibly rather than half-working.
+WAKE_ENABLED=false
+case "${PALWARDEN_WAKE_ENABLED:-false}" in
+  1|true|yes|on) WAKE_ENABLED=true ;;
+  0|false|no|off|"") ;;
+  *) log "PALWARDEN_WAKE_ENABLED must be a boolean." >&2; exit 64 ;;
+esac
+if [[ "$WAKE_ENABLED" == "true" && "$MODE" != "embedded" ]]; then
+  log "PALWARDEN_WAKE_ENABLED=true requires PALWARDEN_MODE=embedded — the wake daemon serves only this container's local lifecycle." >&2
+  exit 64
+fi
+
 # ---------------------------------------------------------------------------
 # Render runtime config from env (both modes). No secrets are baked in the image.
 # ---------------------------------------------------------------------------
@@ -333,14 +349,12 @@ if [[ "$MODE" == "embedded" ]]; then
   # reported through the snapshot, not a reason to gate the service.
   enable_service player-stats
 
-  # Idle-shutdown watcher + UDP knock listener (spec §7.2): ALWAYS supervised
-  # in embedded mode, deliberately NOT gated on IDLE_TIMEOUT/KNOCK_ENABLED.
-  # Each helper re-reads the ops config continuously and decides per tick /
-  # per lease, so enabling or disabling either from the browser takes effect
-  # live — no service toggle, no recreate. Idle ships off (IDLE_TIMEOUT=0);
-  # knock ships on. Neither runs in external mode: there is no local s6
-  # service to stop or wake.
-  enable_service palworld-knock
+  # Without Discord wake, supervise UDP knock so the saved opt-in can be
+  # toggled live. With Discord wake, omit the listener regardless of that
+  # saved setting: its listening leases take the lock the wake worker needs.
+  if [[ "$WAKE_ENABLED" == "false" ]]; then
+    enable_service palworld-knock
+  fi
   enable_service idle-watch
 
   # Upgrade guard for the release that moved /opt/palworld/backups onto its own
@@ -360,6 +374,41 @@ if [[ "$MODE" == "embedded" ]]; then
   if [[ -d "$BACKUPS_DIR" && -z "$(ls -A "$BACKUPS_DIR" 2>/dev/null)" \
         && -n "$(ls -A "$INSTALL_DIR/Pal/Saved/SaveGames" 2>/dev/null)" ]]; then
     log "WARNING: $BACKUPS_DIR is empty but this world already has saves — if you just upgraded, older archives lived in the previous container's writable layer and are NOT in the palwarden-backups volume; they are recoverable only from a still-existing old container ('docker compose cp <old-container>:/opt/palworld/backups ./backups-migrate'). See docker/README.md, 'Upgrading from a pre-volume image'." >&2
+  fi
+
+  # Wake API (Discord /wake, spec C3): explicit opt-in, validated BEFORE the
+  # handoff so an enabled-but-broken configuration fails the boot visibly
+  # instead of coming up with a half-working service. The pinned socket
+  # directory is steam:wake-connect 0750 — a fresh named volume inherits it
+  # from the pre-created image path (never a runtime recursive chown); a
+  # wrong shape is refused rather than silently repaired, because the daemon
+  # itself refuses to bind outside that contract and repairing it here would
+  # paper over a real ownership problem. The credential must exist; its
+  # content/ownership contract (64 hex, root-or-reader 0600) is enforced by
+  # the daemon at bind time, as is everything else config-shaped.
+  if [[ "$WAKE_ENABLED" == "true" ]]; then
+    wake_dir="$(dirname "${PALWARDEN_WAKE_SOCKET:-/run/palwarden-wake/wake.sock}")"
+    wake_cred="${PALWARDEN_WAKE_CREDENTIAL_FILE:-/run/secrets/palwarden_wake}"
+    wake_gid="$(getent group wake-connect | cut -d: -f3 || true)"
+    if [[ -z "$wake_gid" ]]; then
+      log "wake enabled but the wake-connect group is missing from this image." >&2
+      exit 65
+    fi
+    if [[ ! -d "$wake_dir" ]]; then
+      log "wake enabled but socket directory $wake_dir is missing (a fresh volume must inherit steam:wake-connect 0750 from the image path)." >&2
+      exit 65
+    fi
+    read -r wd_uid wd_gid wd_mode < <(stat -c '%u %g %a' "$wake_dir")
+    if { [[ "$wd_uid" != "0" && "$wd_uid" != "$(id -u "$PALWORLD_USER")" ]] \
+         || [[ "$wd_gid" != "$wake_gid" ]] || [[ "$wd_mode" != "750" ]]; }; then
+      log "wake enabled but $wake_dir must be $PALWORLD_USER:wake-connect 0750 (found uid=$wd_uid gid=$wd_gid mode=$wd_mode); refusing to enable wake." >&2
+      exit 65
+    fi
+    if [[ ! -f "$wake_cred" ]]; then
+      log "wake enabled but credential file $wake_cred is missing — mount the wake secret (see docker/discord-bot.env.example)." >&2
+      exit 65
+    fi
+    enable_service wake-api
   fi
 fi
 

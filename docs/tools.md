@@ -572,6 +572,44 @@ the container (both run it as root; see
 
 ---
 
+## Discord wake (optional, container-only)
+
+Two programs exist only for the optional Discord `/wake` feature (overlay
+`docker/compose.discord.yaml`; full operator guide:
+[`discord-bot-setup.md`](discord-bot-setup.md)). Neither runs unless the
+feature is opted in, and neither exists on bare metal.
+
+### `palwarden-waked`
+`/usr/local/sbin/palwarden-waked` (inside the container; s6 service `wake-api`)
+
+Two disjoint jobs, and the split is the security boundary.
+
+| Mode | Does |
+|------|------|
+| *(default: serve)* | Tiny HTTP-shaped server bound ONLY to the Unix socket `PALWARDEN_WAKE_SOCKET` (default `/run/palwarden-wake/wake.sock`): `POST /api/wake` (one scoped bearer; exactly `interaction_id`/`guild_id`/`user_id`) and `GET /api/wake/<receipt>`. Admission = idle + generation + disruptive-queue checks, then a durable SQLite receipt/quota store (`PALWARDEN_WAKE_STATE_DIR`, default `/var/lib/palworld/wake`): idempotent replay, per-player/per-bot quotas, one outstanding wake, v2 execution fences, 24h receipt retention. Disabled by default; fails closed on any invalid config/credential. Never binds TCP, never serves files or proxies REST. |
+| `retire --receipt ID --confirm` | Root-only OFFLINE recovery for an `unknown` intent: lifecycle lock → confirmed idle → confirmed stopped service → privilege drop → atomic immutable+expiry recheck, then frees only the outstanding slot (`unknown`/`operator_reconciled`). Refuses (exit 73/75) on every unmet precondition; never publishes/deletes a job, starts/stops the game, or resets quota/history. |
+
+Config names/defaults and refusal codes: see the module docstring and
+[`discord-bot-setup.md`](discord-bot-setup.md) §6/§12.
+
+### `palwarden-discord-bot`
+`/usr/local/bin/palwarden-discord-bot [run|register|deregister]` (in the
+`wake-bot` sidecar image only)
+
+Thin `discord.py` 2.7.1 Gateway adapter for the `/wake` slash command.
+`run` (the container default) connects with `Intents.none()`, authorizes each
+interaction from verified member payload data (guild, membership, optional
+role IDs — no administrator bypass), defers ephemerally, submits **once** over
+the Unix socket, and polls the receipt (2s interval, 300s budget) to one
+truthful private reply. It never registers commands at startup/reconnect and
+never wakes on connect. `register`/`deregister` are explicit one-time operator
+actions that add/remove **only** the `/wake` command in the configured guild
+(no bulk overwrite). The bot token and wake credential come only from private
+0600 files (`DISCORD_BOT_TOKEN_FILE`, `PALWARDEN_WAKE_CREDENTIAL_FILE`), never
+argv or env values; no library logger is installed.
+
+---
+
 ## Telemetry & reporting
 
 ### `palworld-fps`

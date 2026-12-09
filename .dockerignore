@@ -12,6 +12,11 @@ LICENSE
 *.md
 
 # Never ship secrets or local state into the build context.
+.hermes/
+.superpowers/
+graphify-out/
+.env
+**/.env
 **/settings.env
 **/notify.env
 **/public-info.env

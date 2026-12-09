@@ -30,7 +30,7 @@ stub_tools() {
   for tool in palworld-backup palworld-config-pretty palworld-config-apply-env \
               palworld-config-snapshot palworld-engine-config palworld-graceful-restart \
               palworld-graceful-stop palworld-update palworld-api-save palworld-fps \
-              palworld-restore palworld-backups palworld-knock; do
+              palworld-restore palworld-backups; do
     cat > "$WORK/bin/$tool" <<EOF
 #!/usr/bin/env bash
 echo "\$(basename "\$0") \$*" >> "$WORK/argv.log"
@@ -38,6 +38,21 @@ echo "ran \$(basename "\$0")"
 EOF
     chmod +x "$WORK/bin/$tool"
   done
+  # The wake stub speaks the real machine contract (S1c1/S1c2): a valid
+  # version-1 result object ONLY for --json, human text otherwise. jobd's
+  # wake collector refuses anything else, so a stub that ignored --json
+  # would fail the consumer rather than stand in for the CLI.
+  cat > "$WORK/bin/palworld-knock" <<EOF
+#!/usr/bin/env bash
+echo "\$0 \$*" >> "$WORK/argv.log"
+case " \$* " in
+  *" --json "*)
+    echo '{"version": 1, "status": "ready", "code": "start_ready"}' ;;
+  *)
+    echo "wake: started; ready" ;;
+esac
+EOF
+  chmod +x "$WORK/bin/palworld-knock"
 }
 stub_tools
 
@@ -80,6 +95,20 @@ output_of() {
   PALWARDEN_JOBS_DIR="$WORK/jobs" PYTHONPATH="$LIB" python3 -c "
 import sys, palwarden_jobs as j
 job = j.read_job(sys.argv[1]); print((job or {}).get('output',''))" "$1"
+}
+# wake_field <id> -> "version status code retry diagnostic" from the typed
+# wake fields the S1c2 consumer persists (ABSENT when the slot is missing).
+wake_field() {
+  PALWARDEN_JOBS_DIR="$WORK/jobs" PYTHONPATH="$LIB" python3 -c "
+import sys, palwarden_jobs as j
+job = j.read_job(sys.argv[1]) or {}
+r = job.get('wake_result')
+if not isinstance(r, dict):
+    print('ABSENT')
+else:
+    print(r.get('version'), r.get('status'), r.get('code'),
+          r.get('retry_after_seconds', 'MISSING'),
+          job.get('wake_diagnostic'))" "$1"
 }
 
 # --- a simple file-only action succeeds -----------------------------------
@@ -558,8 +587,12 @@ SAMPLES = {
     "backup": "Engine.ini.20260710T182037Z",
     "staged": archive_name,
     "reason": "operator wake",
+    "wake_fence_version": 2,
     "wake_generation": "0" * 32,
     "wake_expires_at": 4000000000,
+    "wake_boot_id": "6d3ef5ac-7e65-418e-aac9-4008820b2da4",
+    "wake_admitted_boottime_ns": 1_000_000_000_000,
+    "wake_expires_boottime_ns": 1_015_000_000_000,
 }
 # `settings` and `backup` mean different things to different actions (an engine
 # table vs the backup schedule; a config backup vs a world-save archive), so those
@@ -1193,6 +1226,93 @@ OPS_FILE_OVERRIDE="$WORK/nodir/ops.env" jobd --once >/dev/null 2>&1
 assert_eq "$(state_of "$id")" "failed" "a config write failure fails the job"
 assert_eq "$(grep -c "$TOK" "$WORK/jobs/$id.json" || true)" "0" "a failed write still scrubs"
 
+# --- S1C2-01 regression: _scrub_config_token is a real module-level function --
+# The final S1c2 insertion swallowed the `def` line and left the body orphaned
+# inside _execute_wake; the five call sites then named a missing helper, the
+# queue stalled and tokens survived in raw job files. The behavioral checks
+# above cover the worker paths; this pins the BOUNDARY itself: import jobd
+# (fixture queue exported BEFORE import — jobs.JOBS_DIR is resolved at import
+# time — and the main guard keeps the import side-effect free) and run the
+# REAL function against real queue files. Synthetic tokens only; an isolated
+# queue dir so no leftover job can ride the next --once pass.
+scrub_probe="$(
+  PALWARDEN_JOBS_DIR="$WORK/jobs-scrub" PYTHONPATH="$LIB" \
+  PALWARDEN_SBIN_DIR="$WORK/bin" PALWORLD_ENGINE_ENV="$WORK/etc/engine.env" \
+  PALWORLD_BACKUP_DIR="$WORK/backups" PALWARDEN_JOBD_LOCK="$WORK/jobd.lock" \
+  python3 - "$JOBD" <<'EOF'
+import importlib.machinery, importlib.util, json, sys
+
+loader = importlib.machinery.SourceFileLoader("jobd_scrub_probe", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = mod
+loader.exec_module(mod)
+
+import palwarden_jobs as j
+
+failures = []
+def check(name, cond):
+    if not cond:
+        failures.append(name)
+
+scrub = getattr(mod, "_scrub_config_token", None)
+check("callable", callable(scrub))
+if not failures:
+    # nested settings token redacted; unrelated params preserved
+    job = j.create_job("palwarden_config_save",
+                       {"settings": {"KNOCK_TOKEN": "SYN-nested-01",
+                                     "IDLE_TIMEOUT": "30"}})
+    scrub(job["id"])
+    p = j.read_job(job["id"])["params"]
+    check("nested-scrub", p["settings"]["KNOCK_TOKEN"] == j.REDACTED)
+    check("nested-preserve", p["settings"]["IDLE_TIMEOUT"] == "30")
+    # idempotent second scrub
+    scrub(job["id"])
+    check("idempotent",
+          j.read_job(job["id"])["params"]["settings"]["KNOCK_TOKEN"] == j.REDACTED)
+    # top-level token: hand-edited file that skipped the settings slot
+    job = j.create_job("palwarden_config_save", {"settings": {}})
+    path = j.job_path(job["id"])
+    d = json.loads(path.read_text())
+    d["params"]["KNOCK_TOKEN"] = "SYN-toplevel-02"
+    path.write_text(json.dumps(d))
+    scrub(job["id"])
+    check("toplevel-scrub",
+          j.read_job(job["id"])["params"]["KNOCK_TOKEN"] == j.REDACTED)
+    # non-config job left byte-identical
+    job = j.create_job("backup", {})
+    path = j.job_path(job["id"])
+    before = path.read_bytes()
+    scrub(job["id"])
+    check("nonconfig-untouched", path.read_bytes() == before)
+    # vanished job tolerated: a VALID 32-hex id whose file never existed.
+    # R03: id comes from the real new_job_id() so this pins the
+    # missing-valid-file contract; the malformed-id swallow is a separate
+    # property, checked separately below. Guard kept: job_path raises on
+    # invalid ids, so absence is only probed for a well-formed id.
+    missing_id = j.new_job_id()
+    valid = bool(j.JOB_ID_RE.match(missing_id))
+    check("vanished-id-valid", valid)
+    if valid:
+        check("vanished-id-absent", not j.job_path(missing_id).exists())
+    try:
+        scrub(missing_id)
+        check("vanished-tolerated", True)
+    except Exception:
+        check("vanished-tolerated", False)
+    check("vanished-no-file-created", not j.job_path(missing_id).exists())
+    # malformed ids are swallowed too — separate property, separate label
+    try:
+        scrub("0" * 16)
+        check("invalid-id-tolerated", True)
+    except Exception:
+        check("invalid-id-tolerated", False)
+print(("FAIL " + ";".join(failures)) if failures else "OK")
+EOF
+)"
+assert_eq "$scrub_probe" "OK" \
+  "_scrub_config_token is a real module-level function scrubbing fixture jobs"
+
 # --- validation gauntlet (the worker re-validates; no arbitrary keys) -------
 reset_ops
 for bad in '{"settings": "x"}' '{"settings": {"NOPE": "1"}}' \
@@ -1230,73 +1350,148 @@ bad_wake "{\"wake_generation\": \"$(python3 -c 'print("0"*32)')\", \"wake_expire
 bad_wake "{\"wake_generation\": \"$(python3 -c 'print("0"*32)')\", \"wake_expires_at\": 4000000000, \"reason\": \"a\\u0001b\"}" "a control-character reason"
 bad_wake "{\"wake_generation\": \"$(python3 -c 'print("0"*32)')\", \"wake_expires_at\": 4000000000, \"binary\": \"/bin/sh\"}" "an arbitrary parameter"
 
-# --- server_wake: the fence at execution ------------------------------------
-wake_params() {  # wake_params <generation> <expires_at>
-  printf '{"reason": "operator wake", "wake_generation": "%s", "wake_expires_at": %s}' "$1" "$2"
+# --- server_wake: the fence at execution (v2, spec 10.2) --------------------
+# A stored executable wake needs the COMPLETE v2 tuple, minted against the
+# real clocks. Legacy epoch-only (v1) and partial tuples are refused at
+# execution and never upgraded with a fresh deadline. Elapsed freshness is
+# CLOCK_BOOTTIME: an epoch deadline that has not passed cannot keep an
+# elapsed-expired wake executable.
+mint_v2() {  # mint_v2 <generation> [mutation]
+  PYTHONPATH="$LIB" python3 -c '
+import json, sys
+import palwarden_wake as w
+fence = w.mint_fence(sys.argv[1])
+mut = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else ""
+if mut == "v1":
+    fence = {"wake_generation": fence["wake_generation"],
+             "wake_expires_at": fence["wake_expires_at"]}
+elif mut == "boottime-expired":
+    now = w.read_boottime_ns()
+    fence["wake_admitted_boottime_ns"] = now - 30_000_000_000
+    fence["wake_expires_boottime_ns"] = now - 15_000_000_000
+elif mut == "wrong-boot":
+    fence["wake_boot_id"] = "00000000-1111-2222-3333-444444444444"
+elif mut == "drop-boot":
+    del fence["wake_boot_id"]
+elif mut == "version-1":
+    fence["wake_fence_version"] = 1
+fence["reason"] = "operator wake"
+print(json.dumps(fence))' "$1" "${2-}"
 }
-NOW="$(date +%s)"
 reset_state
 lc_do 'import palwarden_lifecycle as lc; lc.ensure_state(); print(lc.read_state()["generation"])' > "$WORK/gen"
 GEN="$(cat "$WORK/gen")"
 : > "$WORK/argv.log"
-id="$(enqueue server_wake "$(wake_params "$GEN" "$((NOW + 60))")")"
+FENCE="$(mint_v2 "$GEN")"
+id="$(enqueue server_wake "$FENCE")"
 jobd --once >/dev/null 2>&1
-assert_eq "$(state_of "$id")" "succeeded" "a fresh wake for the idle generation succeeds"
+assert_eq "$(state_of "$id")" "succeeded" "a fresh v2-fenced wake for the idle generation succeeds"
 assert_contains "$(cat "$WORK/argv.log")" "palworld-knock wake" "wake runs the fixed argv"
-assert_contains "$(cat "$WORK/argv.log")" "--fence-generation $GEN" "the fence generation rides in argv"
+EXP_ARGV="$(python3 -c '
+import json, sys
+f = json.loads(sys.argv[1])
+print("--fence-version %d --fence-generation %s --fence-expires-at %d "
+      "--fence-boot-id %s --fence-admitted-boottime-ns %d "
+      "--fence-expires-boottime-ns %d" % (
+          f["wake_fence_version"], f["wake_generation"], f["wake_expires_at"],
+          f["wake_boot_id"], f["wake_admitted_boottime_ns"],
+          f["wake_expires_boottime_ns"]))' "$FENCE")"
+assert_contains "$(cat "$WORK/argv.log")" "$EXP_ARGV" \
+  "the fixed argv carries the exact v2 tuple in fixed positions"
 assert_contains "$(cat "$WORK/argv.log")" "--reason operator wake" "the validated reason rides in argv"
+assert_contains "$(cat "$WORK/argv.log")" "--json" "wake runs the CLI in machine mode"
+assert_eq "$(wake_field "$id")" "1 ready start_ready MISSING wake_ok" \
+  "a successful wake persists the validated typed result"
+
+wake_refuse() {  # wake_refuse <mutation> <needle> <what>
+  local mutation="$1" needle="$2" what="$3"
+  : > "$WORK/argv.log"
+  local id; id="$(enqueue server_wake "$(mint_v2 "$GEN" "$mutation")")"
+  jobd --once >/dev/null 2>&1
+  assert_eq "$(state_of "$id")" "failed" "server_wake refuses $what"
+  assert_contains "$(output_of "$id")" "$needle" "the refusal for $what names the reason"
+  assert_eq "$(wake_field "$id")" "1 refused refused_fence MISSING wake_fence_refused" \
+    "the refusal for $what is a typed refused/refused_fence result"
+  if grep -q "palworld-knock" "$WORK/argv.log"; then fail "$what still started the CLI"; else pass "$what never runs the wake command"; fi
+}
+wake_refuse v1 "legacy" "a stored legacy epoch-only (v1) tuple"
+wake_refuse drop-boot "incomplete" "a partial v2 tuple"
+wake_refuse version-1 "version" "a v2 tuple claiming the wrong version"
+wake_refuse boottime-expired "expired" "an elapsed-expired wake whose epoch deadline has not passed"
+wake_refuse wrong-boot "boot" "a wake fenced to a different host boot"
 
 : > "$WORK/argv.log"
-id="$(enqueue server_wake "$(wake_params "$GEN" "$((NOW - 1))")")"
-jobd --once >/dev/null 2>&1
-assert_eq "$(state_of "$id")" "failed" "an expired wake fails"
-assert_contains "$(output_of "$id")" "expired" "and says why"
-if grep -q "palworld-knock" "$WORK/argv.log"; then fail "expired wake still started"; else pass "an expired wake never runs the wake command"; fi
-
-id="$(enqueue server_wake "$(wake_params "f$(python3 -c 'print("0"*31)')" "$((NOW + 60))")")"
+id="$(enqueue server_wake "$(mint_v2 "f$(python3 -c 'print("0"*31)')")")"
 jobd --once >/dev/null 2>&1
 assert_eq "$(state_of "$id")" "failed" "a stale-generation wake fails"
 assert_contains "$(output_of "$id")" "generation" "and names the generation"
+assert_eq "$(wake_field "$id")" "1 refused refused_fence MISSING wake_fence_refused" \
+  "a stale-generation wake persists a typed refused result"
 if grep -q "palworld-knock" "$WORK/argv.log"; then fail "stale-generation wake started"; else pass "a stale-generation wake never starts"; fi
 
 lc_do 'import palwarden_lifecycle as lc; lc.write_state("active", "update", rotate=True)'
-id="$(enqueue server_wake "$(wake_params "$GEN" "$((NOW + 60))")")"
+id="$(enqueue server_wake "$(mint_v2 "$GEN")")"
 jobd --once >/dev/null 2>&1
 assert_eq "$(state_of "$id")" "failed" "a wake during active maintenance fails"
+assert_eq "$(wake_field "$id")" "1 refused refused_fence MISSING wake_fence_refused" \
+  "a wake refused during maintenance persists a typed refused result"
 if grep -q "palworld-knock" "$WORK/argv.log"; then fail "wake ran during maintenance"; else pass "wake refuses an active lifecycle"; fi
 
 reset_state   # missing state reads unknown -> fail closed
-id="$(enqueue server_wake "$(wake_params "$GEN" "$((NOW + 60))")")"
+id="$(enqueue server_wake "$(mint_v2 "$GEN")")"
 jobd --once >/dev/null 2>&1
 assert_eq "$(state_of "$id")" "failed" "a wake with no state file fails closed"
+assert_eq "$(wake_field "$id")" "1 failed failed_state_unreadable MISSING wake_state_unreadable" \
+  "an unreadable state file fails the wake closed with a typed result"
 
 reset_state
 mkdir -p "$LCS"; printf 'not json' > "$LCS/state.json"
-id="$(enqueue server_wake "$(wake_params "$GEN" "$((NOW + 60))")")"
+id="$(enqueue server_wake "$(mint_v2 "$GEN")")"
 jobd --once >/dev/null 2>&1
 assert_eq "$(state_of "$id")" "failed" "a corrupt state file fails the wake closed"
+assert_eq "$(wake_field "$id")" "1 failed failed_state_unreadable MISSING wake_state_unreadable" \
+  "a corrupt state file fails the wake closed with a typed result"
 
-# --- the wake job surfaces wake's own outcomes (plan item 3: already-running,
-# busy, cooldown, success and failure must each be a well-formed job) --------
-wake_outcome() {  # wake_outcome <exit> <stdout> <expected-state> <needle>
+# --- the wake job persists typed machine results for every CLI outcome ------
+# S1c2 replaced the legacy "job output carries wake's human line" contract:
+# the collector stores a validated version-1 wake_result + fixed diagnostic,
+# never the child's raw text. Each case drives the real run_job with a stub
+# that emits the machine JSON the real CLI would emit for that outcome.
+wake_outcome() {  # wake_outcome <exit> <json-or-empty> <expected-state> <exp-result>
   reset_state
+  : > "$WORK/argv.log"
   lc_do 'import palwarden_lifecycle as lc; lc.ensure_state(); print(lc.read_state()["generation"])' > "$WORK/gen"
   local gen; gen="$(cat "$WORK/gen")"
+  # The payload is baked into a FILE, never interpolated into the stub's
+  # shell text: the JSON's quotes would be eaten by the heredoc and the
+  # collector would (correctly) reject the mangled output as malformed.
+  rm -f "$WORK/wake_outcome.out"
+  [ -n "$2" ] && printf '%s\n' "$2" > "$WORK/wake_outcome.out"
   cat > "$WORK/bin/palworld-knock" <<EOF
 #!/usr/bin/env bash
-echo "$2"
+echo "\$0 \$*" >> "$WORK/argv.log"
+[ -f "$WORK/wake_outcome.out" ] && cat "$WORK/wake_outcome.out"
 exit $1
 EOF
   chmod +x "$WORK/bin/palworld-knock"
-  local id; id="$(enqueue server_wake "$(wake_params "$gen" "$((NOW + 60))")")"
+  local id; id="$(enqueue server_wake "$(mint_v2 "$gen")")"
   jobd --once >/dev/null 2>&1
-  assert_eq "$(state_of "$id")" "$3" "a wake job whose child says '$2' is $3"
-  assert_contains "$(output_of "$id")" "$2" "the job output carries wake's own line"
+  assert_eq "$(state_of "$id")" "$3" "a wake job whose child says '$2' (rc $1) is $3"
+  assert_eq "$(wake_field "$id")" "$4" "typed wake_result for '$2' rc $1"
+  if grep -q "palworld-knock" "$WORK/argv.log"; then pass "the CLI ran for '$2'"; else fail "the CLI never ran for '$2'"; fi
 }
-wake_outcome 0 "wake: already-running - no start needed" succeeded "already-running"
-wake_outcome 0 "wake: cooldown - refusing to restart within the window" succeeded "cooldown"
-wake_outcome 75 "wake: lifecycle is busy; retry deliberately later" failed "busy"
-wake_outcome 1 "wake: start command failed" failed "failed"
+wake_outcome 0 '{"version": 1, "status": "ready", "code": "start_ready"}' succeeded "1 ready start_ready MISSING wake_ok"
+wake_outcome 0 '{"version": 1, "status": "already_running", "code": "already_running"}' succeeded "1 already_running already_running MISSING wake_ok"
+wake_outcome 0 '{"version": 1, "status": "cooldown", "code": "cooldown", "retry_after_seconds": 570}' succeeded "1 cooldown cooldown 570 wake_ok"
+wake_outcome 65 '{"version": 1, "status": "refused", "code": "refused_fence"}' failed "1 refused refused_fence MISSING wake_ok"
+wake_outcome 75 '{"version": 1, "status": "refused", "code": "refused_busy"}' failed "1 refused refused_busy MISSING wake_ok"
+wake_outcome 1 '{"version": 1, "status": "failed", "code": "failed_start"}' failed "1 failed failed_start MISSING wake_ok"
+wake_outcome 1 '{"version": 1, "status": "unknown", "code": "unknown_outcome"}' failed "1 unknown unknown_outcome MISSING wake_ok"
+# a rc0 no-op is NOT ready, and a contradictory ready-with-nonzero-exit is
+# never apparent success: the collector downgrades it to a typed unknown.
+wake_outcome 1 '{"version": 1, "status": "ready", "code": "start_ready"}' failed "1 unknown unknown_outcome MISSING wake_exit_mismatch"
+# a child that exits 0 without any result line is unknown, never ready.
+wake_outcome 0 '' failed "1 unknown unknown_outcome MISSING wake_no_result"
 stub_tools
 # wake cannot be steered into a down request, a config apply, or a restart:
 # no parameter slot exists for any of them.
@@ -1305,6 +1500,8 @@ for smuggled in '{"down": true}' '{"confirm": true}' '{"wait": 5}' \
   id="$(enqueue server_wake "$smuggled")"
   jobd --once >/dev/null 2>&1
   assert_eq "$(state_of "$id")" "failed" "server_wake refuses smuggled shape $smuggled"
+  assert_eq "$(wake_field "$id")" "1 failed failed_usage MISSING wake_validation_failed" \
+    "the pre-spawn refusal for $smuggled is a typed failed_usage result"
 done
 
 # --- serial jobd maintenance invalidates a queued wake ----------------------
@@ -1313,12 +1510,14 @@ lc_do 'import palwarden_lifecycle as lc; lc.ensure_state(); print(lc.read_state(
 GEN="$(cat "$WORK/gen")"
 : > "$WORK/argv.log"
 mid="$(enqueue graceful_stop '{"confirm": true}')"
-wid="$(enqueue server_wake "$(wake_params "$GEN" "$((NOW + 3600))")")"
+wid="$(enqueue server_wake "$(mint_v2 "$GEN")")"
 jobd --once >/dev/null 2>&1   # runs the stop (a maintenance transaction)
 jobd --once >/dev/null 2>&1   # then would run the wake
 assert_eq "$(state_of "$mid")" "succeeded" "the queued stop succeeds"
 assert_eq "$(state_of "$wid")" "failed" "the wake queued behind maintenance does not execute"
 assert_contains "$(output_of "$wid")" "generation" "it fails on the rotated generation"
+assert_eq "$(wake_field "$wid")" "1 refused refused_fence MISSING wake_fence_refused" \
+  "the delayed wake persists a typed refused result"
 if grep -q "palworld-knock" "$WORK/argv.log"; then fail "delayed wake executed after maintenance"; else pass "no delayed wake after serial maintenance"; fi
 
 # --- the disruptive wrap marks state ----------------------------------------

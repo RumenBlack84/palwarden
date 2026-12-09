@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+"""palwarden-discord-bot — thin discord.py Gateway adapter for /wake.
+
+All policy, transport and orchestration logic lives in the stdlib-only
+``palwarden_discord`` module; this file only wires real Discord objects to
+it. ``discord`` is imported lazily inside the adapter functions, so the
+pure-policy boundary (help, configuration validation) never needs the
+dependency installed.
+
+Adapter contract (plan C4, spec §5/§7; APIs verified against the tagged
+discord.py 2.7.1 source — see the S4 result report):
+
+* ``discord.Client(intents=discord.Intents.none())`` — least intents: slash
+  commands need no gateway intents, and no privileged (member-list or
+  message-content) intent is ever requested.
+* ``discord.app_commands.CommandTree(client)`` — the tree is constructed
+  explicitly. The ``/wake`` command is registered GUILD-scoped to the one
+  configured guild.
+* Membership is taken from verified member data on the interaction
+  (``isinstance(interaction.user, discord.Member)``) — never inferred
+  from ``guild_id`` alone. Role checks use the PAYLOAD role ids
+  (``Member._roles``, member.py:323), not the public ``roles`` property,
+  which silently drops ids missing from the guild role cache
+  (member.py:568-585) — that cache may be empty under ``Intents.none()``.
+* Reply lifecycle: a denial BEFORE acknowledgment uses the canonical
+  initial response ``interaction.response.send_message``; outcomes AFTER
+  ``defer(ephemeral=True)`` use ``interaction.followup.send`` (the
+  initial response raises InteractionResponded once deferred,
+  interactions.py:811/973). Every path is EPHEMERAL with mentions
+  disabled (``discord.AllowedMentions.none()``); only fixed status text
+  and the operator's server label are ever echoed.
+* No command registration/sync happens at startup, on_ready or reconnect.
+  Registration is an explicit operator CLI action using TARGETED
+  single-command operations against the configured guild: a POST upsert
+  adds/updates ONLY the ``/wake`` slash command, and deregistration
+  DELETEs only that command (missing is harmless). The bulk PUT
+  overwrite (``tree.sync``) is never used, so unrelated commands of the
+  SAME application in the SAME guild — slash, user or message, including
+  one named "wake" of a different type — are preserved; global commands
+  and other guilds are never touched.
+* No automatic wake on connect/resume/reconnect: the adapter registers no
+  gateway event handlers at all.
+
+Cancellation (Ctrl-C, shutdown) is control flow: ``asyncio.CancelledError``
+propagates through the callback; the shared flow closes its transport and
+makes no further Unix request or Discord reply. An already-accepted wake
+job may still finish server-side — that is uncertainty, not rollback.
+"""
+
+import asyncio
+import os
+import sys
+import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_LIB = os.path.join(os.path.dirname(_HERE), "lib")
+if _LIB not in sys.path:
+    sys.path.insert(0, _LIB)
+
+import palwarden_discord as pd  # noqa: E402  (stdlib-only policy/transport)
+
+EXIT_CONFIG = 2
+
+WAKE_DESCRIPTION = "Wake the configured Palworld server (operators' guild)."
+
+
+def _payload_role_ids(user):
+    """Cache-independent role ids from a 2.7.1 Member, or None (fail closed).
+
+    discord.py 2.7.1 stores the interaction PAYLOAD's role ids on the
+    Member as ``_roles`` (member.py:323: ``self._roles:
+    utils.SnowflakeList = utils.SnowflakeList(map(int, data['roles']))``)
+    — pure payload data, no cache involved. The public ``roles`` property
+    (member.py:568-585) resolves every id through the guild role cache
+    and SILENTLY DROPS ids that are not cached; with ``Intents.none()``
+    the only cache source is the interaction's partial guild payload,
+    whose ``roles`` field is not doc-guaranteed. Policy therefore reads
+    the payload ids directly. This pins a private SDK field (documented
+    dependency; the S5 real-SDK tier re-verifies it). Missing or
+    malformed member data yields ``None`` so the policy denies — it never
+    falls back to the cache-dependent property.
+    """
+    raw = getattr(user, "_roles", None)
+    if raw is None:
+        return None
+    try:
+        items = list(raw)
+    except TypeError:
+        return None
+    ids = []
+    for role_id in items:
+        # SnowflakeList holds plain ints (map(int, ...)); anything else is
+        # not the documented payload shape and fails closed.
+        if isinstance(role_id, bool) or not isinstance(role_id, int):
+            return None
+        ids.append(str(role_id))
+    return tuple(ids)
+
+
+def extract_facts(interaction):
+    """Reduce a real interaction to the pure policy's fact dict.
+
+    ``member`` is True only when the interaction payload carried verified
+    member data (discord.Member) — the sole accepted proof of guild
+    membership. Role ids come from the payload (``_payload_role_ids``);
+    ``None`` marks missing/malformed member data, which the policy denies.
+    Administrator permission is captured for audit only; the policy never
+    uses it to allow.
+    """
+    import discord
+
+    guild_id = getattr(interaction, "guild_id", None)
+    user = getattr(interaction, "user", None)
+    is_member = isinstance(user, discord.Member)
+    role_ids = ()
+    if is_member:
+        role_ids = _payload_role_ids(user)
+    kind = getattr(getattr(interaction, "type", None), "name", None)
+    data = getattr(interaction, "data", None)
+    command = data.get("name") if isinstance(data, dict) else None
+    interaction_id = getattr(interaction, "id", None)
+    user_id = getattr(user, "id", None)
+    admin = bool(getattr(getattr(interaction, "permissions", None),
+                         "administrator", False))
+    return {
+        "kind": kind,
+        "command": command,
+        "interaction_id": str(interaction_id)
+        if interaction_id is not None else None,
+        "guild_id": str(guild_id) if guild_id is not None else None,
+        "user_id": str(user_id) if user_id is not None else None,
+        "member": is_member,
+        "role_ids": role_ids,
+        "permissions_administrator": admin,
+    }
+
+
+def install_wake(tree, config, *, flow=None, transport_factory=None):
+    """Attach the guild-scoped /wake command to ``tree`` (no sync here)."""
+    import discord
+
+    flow = flow if flow is not None else pd.run_wake_flow
+    if transport_factory is None:
+        def transport_factory():
+            return pd.UnixTransport(config["socket_path"],
+                                    config["credential"])
+
+    @tree.command(name="wake", description=WAKE_DESCRIPTION,
+                  guild=discord.Object(id=int(config["guild_id"])))
+    async def wake(interaction):
+        facts = extract_facts(interaction)
+
+        async def defer():
+            # Ephemeral deferral BEFORE any slow I/O (Discord's 3s window).
+            await interaction.response.defer(ephemeral=True)
+
+        async def deliver(message):
+            # Canonical response lifecycle (interactions.py:811/973):
+            # BEFORE acknowledgment the single reply is the INITIAL
+            # response; after defer the interaction is acknowledged and
+            # only the followup endpoint is valid. This removes any
+            # reliance on undocumented followup-before-response behavior
+            # (no live Discord failure was observed; the ordering simply
+            # stops mattering).
+            kwargs = dict(ephemeral=True,
+                          allowed_mentions=discord.AllowedMentions.none())
+            if interaction.response.is_done():
+                await interaction.followup.send(message, **kwargs)
+            else:
+                await interaction.response.send_message(message, **kwargs)
+
+        transport = transport_factory()
+        try:
+            await flow(facts, config, transport, defer=defer,
+                       reply=deliver, sleep=asyncio.sleep,
+                       time_fn=time.monotonic)
+        except asyncio.CancelledError:
+            raise  # control flow: never answer, never resubmit
+        except Exception:
+            # Fixed text only: no exception detail, path, credential or
+            # remote content ever reaches Discord.
+            await deliver("⚠️ Something went wrong handling /wake; "
+                          "nothing was confirmed started.")
+
+    return wake
+
+
+def build_client(config, *, flow=None, transport_factory=None):
+    """Runtime client: least intents, explicit tree, NO event handlers.
+
+    Nothing is synced and nothing wakes on connect/ready/resume/reconnect —
+    the adapter registers no gateway events and never calls sync at runtime.
+    """
+    import discord
+
+    client = discord.Client(intents=discord.Intents.none())
+    tree = discord.app_commands.CommandTree(client)
+    install_wake(tree, config, flow=flow, transport_factory=transport_factory)
+    return client, tree
+
+
+async def register_commands(config, *, client=None):
+    """Explicit operator action: login, targeted /wake upsert, close.
+
+    Uses the single-command POST (http.py:2305 ``upsert_guild_command``)
+    with the payload built by the tree itself (``Command.to_dict``,
+    commands.py:777): it creates or overwrites ONLY the ``/wake`` SLASH
+    command in the ONE configured guild. The destructive bulk PUT
+    (``tree.sync``) is never used, so unrelated commands of the same
+    application in the same guild are preserved; global commands and
+    other guilds are app-scoped-untouched.
+    """
+    import discord
+
+    own = client is None
+    if own:
+        client = discord.Client(intents=discord.Intents.none())
+    tree = discord.app_commands.CommandTree(client)
+    install_wake(tree, config)
+    await client.login(config["token"])
+    try:
+        guild = discord.Object(id=int(config["guild_id"]))
+        command = tree.get_command("wake", guild=guild)
+        if command is None:  # install_wake just added it; never happens
+            raise RuntimeError("wake command missing from tree")
+        await client.http.upsert_guild_command(
+            client.application_id, guild.id, command.to_dict(tree))
+    finally:
+        await client.close()
+
+
+async def deregister_commands(config, *, client=None):
+    """Explicit operator action: DELETE only this app's /wake SLASH
+    command in the configured guild.
+
+    Resolves the command id via the guild command list (http.py:2280
+    ``get_guild_commands``) and deletes exactly that id (http.py:2330
+    ``delete_guild_command``). A same-name USER or MESSAGE command is a
+    different type and is never touched, nor is any other command,
+    global command, other guild or other application. If /wake is
+    already gone the operation is a harmless no-op (a 404 racing the
+    delete is likewise swallowed). No bulk overwrite is involved.
+    """
+    import discord
+
+    own = client is None
+    if own:
+        client = discord.Client(intents=discord.Intents.none())
+    await client.login(config["token"])
+    try:
+        guild_id = int(config["guild_id"])
+        app_id = client.application_id
+        commands = await client.http.get_guild_commands(app_id, guild_id)
+        for cmd in commands:
+            # type 1 == slash (chat_input); name match is exact.
+            if cmd.get("name") == "wake" and int(cmd.get("type", 1)) == 1:
+                try:
+                    await client.http.delete_guild_command(
+                        app_id, guild_id, cmd["id"])
+                except discord.NotFound:
+                    pass  # already removed concurrently: harmless
+    finally:
+        await client.close()
+
+
+def run_bot(config):
+    client, _tree = build_client(config)
+    # log_handler=None: the library installs no root logger, so tokens and
+    # request details are never written to logs.
+    client.run(config["token"], log_handler=None)
+
+
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="palwarden-discord-bot",
+        description=("Player-initiated /wake Gateway adapter. The bot token "
+                     "and wake credential are read from private files named "
+                     "by DISCORD_BOT_TOKEN_FILE and "
+                     "PALWARDEN_WAKE_CREDENTIAL_FILE; they are never taken "
+                     "from argv or the environment directly."))
+    parser.add_argument("command", nargs="?", default="run",
+                        choices=("run", "register", "deregister"),
+                        help=("run: connect and serve /wake (default). "
+                              "register/deregister: explicit one-time "
+                              "operator actions that add/remove ONLY the "
+                              "/wake command in the configured guild "
+                              "(no bulk overwrite of other commands); "
+                              "never run automatically."))
+    args = parser.parse_args(argv)
+
+    try:
+        config = pd.build_bot_config()
+    except pd.BotConfigError as exc:
+        # Fixed code only — no paths, values or secrets.
+        print("palwarden-discord-bot: configuration refused (%s)"
+              % exc.code, file=sys.stderr)
+        return EXIT_CONFIG
+
+    if args.command == "run":
+        run_bot(config)
+    elif args.command == "register":
+        asyncio.run(register_commands(config))
+    else:
+        asyncio.run(deregister_commands(config))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

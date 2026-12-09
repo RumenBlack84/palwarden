@@ -6,21 +6,66 @@
 # world and the config. Exercises the real docker/compose.yaml, including the
 # nested submount (palworld-saved mounted *inside* palworld-server).
 #
-# Runs under its own compose project/ports so it cannot disturb a real stack.
+# Isolation (S5c): the compose file is COPIED into private scratch (so the
+# project directory can never pick up a host/repo .env for interpolation or
+# the service-level env_file), and the override pins a fresh random project,
+# image tag, container name and loopback-only published ports — all
+# collision-checked before any mutation. The merged render is audited before
+# `up`. Cleanup removes only the project/volumes this run created; a
+# pre-existing stack is never adopted or torn down.
+#
+# Requires docker + docker compose and an exported TMPDIR (private scratch).
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$DIR/../.." && pwd)"
 source "$DIR/../lib/assert.sh"
+# shellcheck source=tests/lib/integration.sh
+source "$DIR/../lib/integration.sh"
 
-PROJECT="palwarden-persist-test"
+itest_scratch pw-itest-persist >/dev/null \
+  || { echo "setup: export TMPDIR to a private scratch first (host /tmp is not used)" >&2; exit 1; }
+SCRATCH="$ITEST_SCRATCH"
+RUN="$(itest_id)"
+PROJECT="pw-itest-persist-$RUN"
+IMG="pw-itest-persist-$RUN:img"
+C="pw-itest-persist-$RUN"
 FAKE="$REPO/tests/fixtures/fake-server"
-WORK="$(mktemp -d)"
+trap itest_cleanup EXIT
+
+if ! docker compose version >/dev/null 2>&1; then
+  echo "  docker compose unavailable — skipping"; assert_report; exit 0
+fi
+
+# Collision checks BEFORE any mutation: a taken project/image/container name is
+# a setup failure, never an adoption or removal of what is already there.
+itest_reserve_project  "$PROJECT" || { echo "setup: compose project already exists: $PROJECT" >&2; exit 1; }
+itest_reserve_image    "$IMG"     || { echo "setup: image tag already exists: $IMG" >&2; exit 1; }
+itest_reserve_container "$C"      || { echo "setup: container name already exists: $C" >&2; exit 1; }
+itest_track_project "$PROJECT"    # reservation bookkeeping ONLY — every compose
+                                  # resource is registered individually with a
+                                  # verified identity; a live label scan grants
+                                  # no deletion authority (S5C-02)
+
+# Per-volume CREATION-TIME ownership tokens (S5C-01). Each token is declared
+# in the scratch override so compose writes it into the volume label at
+# creation, and the game volume is pre-created with its token explicitly.
+# Cleanup (and re-tracking) only ever trusts a volume that still carries the
+# token recorded for it — a same-name replacement cannot.
+declare -A VTOK
+for v in palworld-server palworld-saved palwarden-state palwarden-backups \
+         palwarden-config-snapshots palwarden-config-backups palwarden-ops; do
+  VTOK[$v]="$(itest_id)"
+done
+
+# Random free loopback ports (a bind race is a setup failure, not a pass).
+GAME_PORT="$(itest_free_port)" || { echo "setup: no free loopback port" >&2; exit 1; }
+WEBUI_PORT="$(itest_free_port)" || { echo "setup: no free loopback port" >&2; exit 1; }
 
 export COMPOSE_PROFILES=embedded
 export UPDATE_ON_START=false
 export ADMIN_PASSWORD=not-a-real-admin-password
-export PALWORLD_GAME_PORT=18211
-export WEBUI_PORT=18088
+export PALWORLD_GAME_PORT="$GAME_PORT"
+export WEBUI_PORT="$WEBUI_PORT"
 # A non-default seed for the backup schedule, so the seeding path is actually armed
 # when the panel-saved-schedule assertions below run. Without it, "the recreate did
 # not re-render the schedule" would pass for the wrong reason: there would be
@@ -29,45 +74,111 @@ export BACKUP_RETENTION_DAYS=7
 
 # Server settings go through an env file, the documented mechanism (compose
 # forwards .env into the container so open-ended PALWORLD_CFG_* keys work).
-set_server_name() { printf 'PALWORLD_CFG_SERVER_NAME=%s\n' "$1" > "$WORK/test.env"; }
+set_server_name() { printf 'PALWORLD_CFG_SERVER_NAME=%s\n' "$1" > "$SCRATCH/test.env"; }
 set_server_name "persistence probe"
 
-# Distinct container name so a running stack does not clash.
-cat > "$WORK/override.yml" <<EOF
+# The compose inputs are copied into scratch: the project directory is then
+# ours, so neither the service-level `env_file: .env` nor project-directory
+# interpolation can ever see a real .env. The override re-pins everything that
+# must be unique, with an absolute build context (the copy is not next to the
+# repo) and loopback-only published ports. `!override` REPLACES the base ports
+# list (compose otherwise MERGES port entries keyed by their full mapping, so
+# an added loopback entry would coexist with the base wildcard entry and the
+# duplicate bind fails `up`).
+cp "$REPO/docker/compose.yaml" "$SCRATCH/compose.yaml"
+vol_labels=""
+for v in palworld-server palworld-saved palwarden-state palwarden-backups \
+         palwarden-config-snapshots palwarden-config-backups palwarden-ops; do
+  vol_labels+="  $v:"$'\n'"    labels:"$'\n'"      pw-itest.owner: \"${VTOK[$v]}\""$'\n'
+done
+cat > "$SCRATCH/override.yml" <<EOF
 services:
   palwarden:
-    container_name: palwarden-persist-test
+    image: $IMG
+    build:
+      context: $REPO
+      dockerfile: docker/Dockerfile
+    container_name: $C
     env_file:
-      - path: $WORK/test.env
+      - path: $SCRATCH/test.env
         required: true
+    ports: !override
+      - "127.0.0.1:$GAME_PORT:8211/udp"
+      - "127.0.0.1:$WEBUI_PORT:8088"
+volumes:
+$vol_labels
+# SOLI-02: the project network is EXTERNAL with an explicit random name,
+# created through the registry boundary (the FULL ID returned by the creating
+# call is recorded) and verified before every up. down cannot delete
+# external networks, and the registry removes the recorded ID at teardown —
+# a same-name replacement can never be adopted or removed by this suite.
+# The persistence semantics this scenario promises are unchanged: volumes
+# survive down (no -v), containers are destroyed and recreated.
+networks:
+  default:
+    external: true
+    name: ${PROJECT}_default
 EOF
 
-dc() { docker compose -p "$PROJECT" -f "$REPO/docker/compose.yaml" -f "$WORK/override.yml" "$@"; }
-cleanup() {
-  dc down -v --remove-orphans >/dev/null 2>&1 || true
-  # Volumes seeded with `docker run -v` lack compose's labels, so `down -v` skips
-  # them; remove by name so the test never leaks state.
-  for v in palworld-server palworld-saved palwarden-state palwarden-backups \
-           palwarden-config-snapshots palwarden-config-backups; do
-    docker volume rm -f "${PROJECT}_${v}" >/dev/null 2>&1 || true
-  done
-  rm -rf "$WORK"
+# Clean allowlisted environment for compose: only the documented PUBLIC inputs
+# this suite sets, plus what the docker CLI itself needs. Inherited variables
+# (PALWARDEN_*, DISCORD_*, credentials, ...) can never widen the render.
+dc_env=(env -i PATH="$PATH" HOME="$HOME"
+  PYTHONPYCACHEPREFIX="$PYTHONPYCACHEPREFIX"
+  COMPOSE_PROFILES="$COMPOSE_PROFILES"
+  UPDATE_ON_START="$UPDATE_ON_START"
+  ADMIN_PASSWORD="$ADMIN_PASSWORD"
+  PALWORLD_GAME_PORT="$PALWORLD_GAME_PORT"
+  WEBUI_PORT="$WEBUI_PORT"
+  BACKUP_RETENTION_DAYS="$BACKUP_RETENTION_DAYS")
+[ -n "${DOCKER_HOST:-}" ]    && dc_env+=("DOCKER_HOST=$DOCKER_HOST")
+[ -n "${DOCKER_CONTEXT:-}" ] && dc_env+=("DOCKER_CONTEXT=$DOCKER_CONTEXT")
+[ -n "${DOCKER_CONFIG:-}" ]  && dc_env+=("DOCKER_CONFIG=$DOCKER_CONFIG")
+[ -n "${XDG_RUNTIME_DIR:-}" ] && dc_env+=("XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR")
+dc() {
+  "${dc_env[@]}" docker compose --project-directory "$SCRATCH" -p "$PROJECT" \
+    -f "$SCRATCH/compose.yaml" -f "$SCRATCH/override.yml" "$@"
 }
-trap cleanup EXIT
-
-if ! docker compose version >/dev/null 2>&1; then
-  echo "  docker compose unavailable — skipping"; assert_report; exit 0
-fi
 
 SAVED_MARKER=/opt/palworld/server/Pal/Saved/SaveGames/world-marker.txt
 CFG=/opt/palworld/server/Pal/Saved/Config/LinuxServer/PalWorldSettings.ini
 
-# Start clean, then seed the game volume with the dummy server (no 5GB download).
-dc down -v --remove-orphans >/dev/null 2>&1 || true
+# No destructive pre-clean here (S5CO-03). The project was reserved clean
+# above — no labeled containers, no `<project>_*` volumes or networks existed
+# at setup — so a `down` with the volumes flag could only ever delete a
+# resource created AFTER the reservation by someone else: name membership in
+# this config is not creation proof. Compose creates everything it needs for
+# the fresh project on `up`/`build` below.
 echo "  building + seeding ..."
 dc build >/dev/null 2>&1 || { fail "compose build failed"; assert_report; exit 1; }
+itest_track_image "$IMG"
+
+# Audit the ACTUAL merged render before `up`: our names/ports, no shared
+# palwarden:latest anywhere in what compose will create, and every published
+# port loopback-bound (compose renders ports in long form: host_ip + published).
+dc config > "$SCRATCH/render.yaml" 2>"$SCRATCH/render.err" \
+  || { fail "compose config (render) failed: $(cat "$SCRATCH/render.err")"; assert_report; exit 1; }
+assert_file_contains "$SCRATCH/render.yaml" "container_name: $C" "render: our container name"
+assert_file_contains "$SCRATCH/render.yaml" "image: $IMG" "render: our private image tag"
+assert_not_contains "$SCRATCH/render.yaml" "palwarden:latest" "render: no shared image tag"
+assert_file_contains "$SCRATCH/render.yaml" "published: \"$WEBUI_PORT\"" "render: our webui port published"
+assert_file_contains "$SCRATCH/render.yaml" "published: \"$GAME_PORT\"" "render: our game port published"
+n_ports="$(grep -c 'mode: ingress' "$SCRATCH/render.yaml")"
+n_loop="$(grep -c 'host_ip: 127.0.0.1' "$SCRATCH/render.yaml")"
+assert_eq "$n_ports" "$n_loop" "render: every published port is loopback-bound ($n_loop/$n_ports)"
+assert_eq "$n_ports" "2" "render: exactly the two intended port mappings (no base-list merge leftovers)"
+
+# Pre-create the game volume WITH its ownership token (the seed run below
+# would otherwise create it implicitly, unlabeled — indistinguishable from a
+# stranger's volume at cleanup time). Compose then adopts the existing volume
+# and never relabels it (measured on Docker 26.1.5).
+docker volume create --label "pw-itest.owner=${VTOK[palworld-server]}" \
+  "${PROJECT}_palworld-server" >/dev/null \
+  || { fail "seeding: could not pre-create the game volume"; assert_report; exit 1; }
+itest_track_volume "${PROJECT}_palworld-server" "${VTOK[palworld-server]}" \
+  || { fail "seeding: game volume does not carry its creation token"; assert_report; exit 1; }
 docker run --rm -v "${PROJECT}_palworld-server":/dst -v "$FAKE":/src:ro \
-  --entrypoint sh palwarden:latest -c 'cp -a /src/. /dst/ && chown -R steam:steam /dst' >/dev/null 2>&1 \
+  --entrypoint sh "$IMG" -c 'cp -a /src/. /dst/ && chown -R steam:steam /dst' >/dev/null 2>&1 \
   || { fail "seeding the game volume failed"; assert_report; exit 1; }
 
 wait_ready() {
@@ -75,9 +186,42 @@ wait_ready() {
     i=$((i+1)); [ $i -gt 30 ] && exit 1; sleep 1; done'
 }
 
+# Record the compose-managed resources once they exist, each with a VERIFIED
+# identity: a volume must carry the creation token this run declared in the
+# override (S5C-01 — a same-name replacement cannot, and is left unowned with
+# a loud failure so any leak stays visible); the container is tracked by its
+# LIVE ID because --force-recreate replaces the incarnation, so a name-only
+# marker would pin a stale ID forever. An interrupted run's trap then cleans
+# exactly this project's resources and nothing else.
+track_project_volumes() {
+  local v line cid
+  for v in palworld-server palworld-saved palwarden-state palwarden-backups \
+           palwarden-config-snapshots palwarden-config-backups palwarden-ops; do
+    docker volume inspect "${PROJECT}_${v}" >/dev/null 2>&1 || continue
+    line="$(printf 'volume	%s	%s' "${PROJECT}_${v}" "${VTOK[$v]}")"
+    grep -qxF -- "$line" "$ITEST_OWNED" && continue
+    itest_track_volume "${PROJECT}_${v}" "${VTOK[$v]}" \
+      || fail "ownership: ${PROJECT}_${v} does not carry this run's creation token (left unowned)"
+  done
+  cid="$(docker inspect --type container -f '{{.Id}}' "$C" 2>/dev/null)" || return 0
+  grep -qxF -- "$(printf 'container	%s	%s' "$C" "$cid")" "$ITEST_OWNED" && return 0
+  itest_track container "$C" "$cid"
+}
+# The project network is EXTERNAL to compose (override above): this run
+# creates it at its own registry boundary and records the FULL ID its creating
+# call returned. Compose attaches external networks BY NAME and cannot enforce
+# WHICH incarnation answers, so every up is preceded by the pre-up gate
+# (itest_ensure_network: verify the recorded incarnation; recreate+record only
+# when genuinely absent). `down` cannot delete external networks; the registry
+# removes the recorded ID at final teardown. The live ID is NEVER re-read to
+# "register" the network — that would adopt whatever currently occupies the
+# name (SOLI-02 RC-2).
+
 # ---------------------------------------------------------------- first boot --
-dc up -d >/dev/null 2>&1 || { fail "first compose up failed"; assert_report; exit 1; }
-C=palwarden-persist-test
+itest_ensure_network "${PROJECT}_default" \
+  || { fail "first up: project network creation/gate failed (unknown occupant never adopted)"; assert_report; exit 1; }
+dc up -d >/dev/null 2>&1 || { fail "first compose up failed" ; assert_report; exit 1; }
+track_project_volumes
 wait_ready "$C" || fail "server did not come up on first boot"
 
 # config from the environment was applied
@@ -88,12 +232,23 @@ docker exec --user root "$C" sh -c "mkdir -p \$(dirname $SAVED_MARKER) && \
 assert_rc 0 docker exec "$C" grep -qx 'world-data-v1' "$SAVED_MARKER"
 
 # the save must live in the palworld-saved volume, not the parent server volume
-saved_in_saved="$(docker run --rm -v "${PROJECT}_palworld-saved":/v --entrypoint sh palwarden:latest \
+saved_in_saved="$(docker run --rm -v "${PROJECT}_palworld-saved":/v --entrypoint sh "$IMG" \
   -c 'cat /v/SaveGames/world-marker.txt 2>/dev/null' 2>/dev/null || true)"
 assert_eq "$saved_in_saved" "world-data-v1" "save data lands in the palworld-saved volume"
 
 # --------------------------------------------------------------- down and up --
-dc down >/dev/null 2>&1 || fail "compose down failed"
+# `down` is destructive by design here, and it is GATED (SOLI-02 RC-1):
+# compose selects by membership labels, so the audit must first prove every
+# live project member is a recorded creation of this run. An unregistered
+# same-name replacement carrying full Compose labels refuses the down and
+# SURVIVES; own resources still go through the registry. The fixture network
+# is EXTERNAL, so `down` cannot delete it at all — the SAME verified
+# incarnation is re-attached by the next `up` after the pre-up gate.
+if itest_project_members_registered "$PROJECT"; then
+  dc down >/dev/null 2>&1 || fail "compose down failed"
+else
+  fail "down refused: unregistered container carries this project's labels (unknown preserved; own resources go through the registry)"
+fi
 # `down` without -v must keep the volumes
 assert_rc 0 docker volume inspect "${PROJECT}_palworld-saved"
 assert_rc 0 docker volume inspect "${PROJECT}_palworld-server"
@@ -101,7 +256,10 @@ assert_rc 0 docker volume inspect "${PROJECT}_palworld-server"
 out="$(docker ps -a --filter "name=^${C}$" --format '{{.Names}}')"
 assert_eq "$out" "" "container removed by down"
 
+itest_ensure_network "${PROJECT}_default" \
+  || { fail "second up: pre-up network gate failed (unknown occupant preserved)"; assert_report; exit 1; }
 dc up -d >/dev/null 2>&1 || { fail "second compose up failed"; assert_report; exit 1; }
+track_project_volumes
 wait_ready "$C" || fail "server did not come up on second boot"
 
 # ------------------------------------------------------------ what persisted --
@@ -173,7 +331,14 @@ assert_contains "$sched_before" '"BACKUP_INTERVAL_HOURS": 6' "...and the non-def
 
 # --force-recreate replaces the container (and its writable layer) while keeping
 # the named volumes — exactly what `git pull && docker compose up -d` does.
+itest_ensure_network "${PROJECT}_default" \
+  || { fail "recreate: pre-up network gate failed (unknown occupant preserved)"; assert_report; exit 1; }
 dc up -d --force-recreate >/dev/null 2>&1 || fail "compose up --force-recreate failed"
+# The recreate replaced the container's incarnation; record the LIVE id (the
+# stale registry line can never match at cleanup). The EXTERNAL network is
+# NOT re-created by up: the gate above verified the SAME recorded incarnation
+# still answers the name (a verified-owned network survives force-recreate).
+track_project_volumes
 wait_ready "$C" || fail "server did not come up after --force-recreate"
 assert_rc 0 docker exec "$C" test -f "/opt/palworld/backups/$bk_name"
 after_sum="$(docker exec "$C" sh -c "sha256sum < '/opt/palworld/backups/$bk_name' 2>/dev/null" | awk '{print $1}')"
@@ -211,16 +376,41 @@ assert_rc 0 docker volume inspect "${PROJECT}_palwarden-config-snapshots"
 assert_rc 0 docker volume inspect "${PROJECT}_palwarden-config-backups"
 
 # a changed setting is picked up on reboot even though the file was locked
-dc down >/dev/null 2>&1
+# (gated down: same membership audit as the first down site above)
+if itest_project_members_registered "$PROJECT"; then
+  dc down >/dev/null 2>&1
+else
+  fail "third down refused: unregistered container carries this project's labels (unknown preserved)"
+fi
 set_server_name "renamed after restart"
+itest_ensure_network "${PROJECT}_default" \
+  || { fail "third up: pre-up network gate failed (unknown occupant preserved)"; assert_report; exit 1; }
 dc up -d >/dev/null 2>&1
+track_project_volumes
 wait_ready "$C" || fail "server did not come up on third boot"
 assert_rc 0 docker exec "$C" grep -qF 'ServerName="renamed after restart"' "$CFG"
 assert_rc 0 docker exec "$C" grep -qx 'world-data-v1' "$SAVED_MARKER"
 
 # --- tearing the stack down for real ----------------------------------------
-# Config is mutable, so `down -v` removes the volumes with no extra steps.
-dc down -v >/dev/null 2>&1
+# Volumes go through the token gate, not through compose: the gated `down`
+# removes this run's containers only, and each declared volume is then
+# removed only while its live creation token still matches the token recorded
+# at creation. The EXTERNAL project network survives `down` by design and is
+# removed by the EXIT trap's registry pass, targeting its creation-recorded
+# ID. An unknown or replaced resource therefore SURVIVES this teardown and
+# the census guard fails loudly instead of silently destroying it (S5CO-03 /
+# SOLI-02).
+if itest_project_members_registered "$PROJECT"; then
+  dc down >/dev/null 2>&1
+else
+  fail "final down refused: unregistered container carries this project's labels (unknown preserved)"
+fi
+for v in palworld-server palworld-saved palwarden-state palwarden-backups \
+         palwarden-config-snapshots palwarden-config-backups palwarden-ops; do
+  itest_remove_volume "${PROJECT}_$v" \
+    || fail "teardown: refused to remove ${PROJECT}_$v (ownership uncertain — it is LEAKED, not deleted)"
+done
 assert_rc 1 docker volume inspect "${PROJECT}_palworld-saved"
 
+echo "  scratch kept: $SCRATCH"
 assert_report

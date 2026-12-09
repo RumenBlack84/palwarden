@@ -982,6 +982,13 @@ assert_eq "$(wake_code '{"wake_generation":"'"$(python3 -c 'print("0"*32)')"'","
   "400" "a caller-supplied wake_generation is refused"
 assert_eq "$(wake_code '{"wake_expires_at":4000000000}')" \
   "400" "a caller-supplied wake_expires_at is refused"
+# v2 (spec 10.2): every internal key is caller-forbidden, even as null —
+# "present but empty" is still a caller claiming the server's minting role.
+for forged in wake_fence_version wake_generation wake_expires_at wake_boot_id \
+              wake_admitted_boottime_ns wake_expires_boottime_ns; do
+  assert_eq "$(wake_code "{\"$forged\":null}")" "400" \
+    "a caller-supplied $forged (even null) is refused"
+done
 assert_eq "$(wake_code '{"reason":"'"$(python3 -c 'print("r"*201)')"'"}')" \
   "400" "an over-long reason is refused"
 rm -rf "$LCS2"
@@ -1000,13 +1007,24 @@ import json, sys, time
 job = json.load(open(sys.argv[1]))
 p = job['params']
 now = int(sys.argv[3])
+now_bt = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+boot = open('/proc/sys/kernel/random/boot_id').read().strip()
 gen_ok = p['wake_generation'] == sys.argv[2]
 exp = p['wake_expires_at']
+admitted = p.get('wake_admitted_boottime_ns')
+expires_bt = p.get('wake_expires_boottime_ns')
+v2_ok = (p.get('wake_fence_version') == 2
+         and p.get('wake_boot_id') == boot
+         and isinstance(admitted, int) and not isinstance(admitted, bool)
+         and isinstance(expires_bt, int) and not isinstance(expires_bt, bool)
+         and expires_bt - admitted == 15_000_000_000
+         and admitted <= now_bt < expires_bt)
 print('gen' if gen_ok else 'BADGEN',
       'exp' if now + 12 <= exp <= now + 16 else 'BADEXP %d' % exp,
+      'v2' if v2_ok else 'BADV2',
       p.get('reason'))" "$JOBS2/$wid.json" "$GEN2" "$NOW2")"
-assert_eq "$out" "gen exp player at the gate" \
-  "the server mints the generation and a ~15s expiry itself"
+assert_eq "$out" "gen exp v2 player at the gate" \
+  "the server mints the full v2 fence itself (generation, ~15s expiry, boot id, BOOTTIME pair)"
 # a queued disruptive job fences admission (posted to THIS server's fresh
 # queue — the main server's queue carries leftovers from the tests above)
 assert_eq "$(code -u "$CREDS" -H "$TOKHDR" -H 'Content-Type: application/json' \

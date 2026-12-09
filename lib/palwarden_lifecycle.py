@@ -55,6 +55,8 @@ import tempfile
 import time
 from datetime import datetime, timezone
 
+import palwarden_wake as wake  # shared pure fence helpers (no cycle: wake imports nothing here)
+
 __all__ = [
     "FD_ENV",
     "LifecycleError",
@@ -838,7 +840,34 @@ def _readiness(api_bin=None, timeout_s=None, poll_s=None):
         time.sleep(max(0.05, poll_s))
 
 
-def start_if_down(fd, reason="explicit", config=None, service=None):
+def _fence_start_refusal(fence):
+    """Final fenced-start validation (spec 10.2). Returns bounded text or None.
+
+    Reads trustworthy state, boot identity and clocks NOW — after whatever
+    slow observations preceded this call — with BOOTTIME read LAST so the
+    elapsed deadline is evaluated against the freshest reading available.
+    Readers keep their original failure on WakeFenceError.__cause__; only the
+    stable code is mapped to bounded text here. No locks are taken and no
+    state is written: the caller already owns the lifecycle.
+    """
+    try:
+        state = read_state()
+    except LifecycleError:
+        return wake.refusal_text("fence_state_unavailable")
+    try:
+        boot_id = wake.read_boot_id()
+        now_epoch = wake.read_epoch_seconds()
+        now_boottime = wake.read_boottime_ns()
+    except wake.WakeFenceError as exc:
+        return wake.refusal_text(exc.code)
+    code = wake.validate_fence(
+        fence, now_epoch=now_epoch, now_boottime_ns=now_boottime,
+        current_boot_id=boot_id, current_generation=state["generation"],
+        lifecycle_status=state["status"])
+    return None if code is None else wake.refusal_text(code)
+
+
+def start_if_down(fd, reason="explicit", config=None, service=None, fence=None):
     """The one truthful idempotent start (spec §4.3).  Caller holds `fd`.
 
     Rechecks state, config, and cooldown under ownership; starts ONLY a
@@ -846,14 +875,31 @@ def start_if_down(fd, reason="explicit", config=None, service=None):
     never queues a delayed wake.  Returns a dict:
       status: started | already-running | cooldown | refused | error
       readiness: healthy | unverified | failed (started only)
+      code: explicit machine outcome token (S1c1; see palwarden_wake's
+        WAKE_RESULT_STATUS_CODES for the status/code allowlists — machine
+        callers map on THIS, never on the human message)
+      service_observation: running | starting (already-running only)
+      retry_after_seconds: int (cooldown only)
       message: operator-facing text (never contains the knock token)
+
+    `fence` (spec 10.2) is the OPTIONAL complete v2 wake-fence tuple from a
+    fenced caller (palworld-knock wake). Unfenced callers pass nothing and
+    behave exactly as before. When present, the tuple is re-validated AFTER
+    the config/state/service/cooldown reads and immediately before the
+    cooldown-write/start decision, and AGAIN after the cooldown write and
+    immediately before the actual service start — a slow supervisor read or
+    a slow fsync must not consume the deadline and still authorize a start.
+    On expiry the consumed cooldown is deliberately NOT refunded (persist-
+    before-start stands; no automatic retry). Readiness may finish after the
+    fence expires: only the START decision must be in-window.
     """
     if config is None:
         try:
             import palwarden_ops
             config = palwarden_ops.resolve()
         except Exception as e:
-            return {"status": "error", "message": "config unreadable, refusing to wake: %s" % e}
+            return {"status": "error", "code": "failed_config",
+                    "message": "config unreadable, refusing to wake: %s" % e}
     cooldown_s = int(config.get("KNOCK_COOLDOWN", 600))
 
     # Spec §4.4: an interrupted/unsafe maintenance marker inhibits AUTOMATIC
@@ -866,55 +912,103 @@ def start_if_down(fd, reason="explicit", config=None, service=None):
     try:
         lstate = read_state()
     except LifecycleError as e:
-        return {"status": "error",
+        return {"status": "error", "code": "failed_state_unreadable",
                 "message": "lifecycle state unreadable, refusing to wake blind: %s" % e}
     if lstate["status"] != "idle":
-        return {"status": "refused",
+        return {"status": "refused", "code": "refused_maintenance",
                 "message": "lifecycle status is %s, not idle; automatic wake "
                            "inhibited until acknowledge-maintenance after "
                            "operator recovery" % lstate["status"]}
 
     state = service_state(service)
     if state in ("running", "starting"):
+        # S1c1 machine contract: the bounded observation distinguishes an
+        # already-running service from one still starting, WITHOUT implying
+        # readiness either way and without touching the service. Human
+        # status/message stay exactly as before.
         return {"status": "already-running",
+                "code": "already_running" if state == "running" else "starting",
+                "service_observation": state,
                 "message": "service is %s; no action taken" % state}
     if state == "crash-backoff":
-        return {"status": "refused",
+        return {"status": "refused", "code": "refused_crash_backoff",
                 "message": "service is down but wanted-up (crash-backoff); "
                            "the supervisor is still trying — wake refused"}
     if state == "stopping":
-        return {"status": "refused",
+        return {"status": "refused", "code": "refused_stopping",
                 "message": "service is stopping; wake refused (retry after the stop completes)"}
     if state == "no-supervisor":
-        return {"status": "refused", "message": "no service supervisor found; wake refused"}
+        return {"status": "refused", "code": "refused_no_supervisor",
+                "message": "no service supervisor found; wake refused"}
     if state != "stopped":
-        return {"status": "refused",
+        return {"status": "refused", "code": "refused_service_state_unknown",
                 "message": "service state is unknown; wake refused (never start blind)"}
 
     cd, age = cooldown_status(cooldown_path(), cooldown_s)
     if cd == "invalid":
-        return {"status": "error",
+        return {"status": "error", "code": "failed_cooldown_corrupt",
                 "message": "cooldown file %s is corrupt or carries a future "
                            "timestamp; failing closed — inspect or remove it "
                            "(bounded warning, see spec §6.2)" % cooldown_path()}
     if cd == "active":
-        return {"status": "cooldown",
+        # Numeric retry-after from the REAL age under our ownership (never
+        # parsed from the message), rounded UP so a retry can never land
+        # inside the remaining window; clamped to the ops cooldown bound.
+        remaining_ms = int(cooldown_s) * 1000 - int(age or 0)
+        retry_s = max(0, min(86_400, -(-remaining_ms // 1000)))
+        return {"status": "cooldown", "code": "cooldown",
+                "retry_after_seconds": retry_s,
                 "message": "cooldown active: last wake %.0fs ago (<%ds); no action taken"
                            % ((age or 0) / 1000.0, cooldown_s)}
 
+    # Spec 10.2 final freshness gate: every read above (config resolve,
+    # state, supervisor, cooldown) may have been slow, so a fenced wake is
+    # re-validated HERE — after all of them and immediately before the
+    # cooldown-write/start decision — not merely at the caller's earlier
+    # under-ownership check.
+    if fence is not None:
+        refusal = _fence_start_refusal(fence)
+        if refusal is not None:
+            return {"status": "refused", "code": "refused_fence",
+                    "message": refusal}
+
     write_cooldown()  # BEFORE start (spec §6.2): a crash mid-start still cools down
+    # The cooldown write (mkstemp + fsync on a slow disk) can itself consume
+    # the remaining fence lifetime: re-check immediately before the actual
+    # service start. On expiry the cooldown stays consumed — never cleared,
+    # never refunded, no automatic retry; starting late is what the fence
+    # exists to prevent, and a conservative cooldown is the safe residue.
+    if fence is not None:
+        refusal = _fence_start_refusal(fence)
+        if refusal is not None:
+            return {"status": "refused", "code": "refused_fence",
+                    "message": refusal}
     # R9 (Sol review): spec §6.3 requires a truthful failure post on the
     # wake path. These early failures used to return silently; post exactly
     # ONE bounded notification (message truncated, helper nonfatal). Quiet
     # no-ops (already-running/cooldown/refused) return earlier and stay
     # silent per §6.3.
-    def _fail(msg):
+    def _fail(msg, code):
         _notify("wake", "wake (%s): %s" % (reason, msg[:200]))
-        return {"status": "error", "message": msg}
+        return {"status": "error", "code": code, "message": msg}
     try:
         _start_service(fd, service)
+    except subprocess.TimeoutExpired:
+        # The starter ran past its fixed 60s bound.  subprocess.run kills the
+        # starter on timeout, but the supervisor may already have ACCEPTED the
+        # start (systemctl/s6-svc can block long after dispatch), so
+        # "failed_start" here would be false certainty inviting an automatic
+        # second start.  Map to the existing unconfirmed outcome: the knock
+        # machine adapter renders it unknown/unknown_start_outcome and the
+        # receipt contract resolves the outstanding slot as unknown.  Fixed
+        # bounded text only: TimeoutExpired embeds argv, so the exception is
+        # never echoed.  _start_service's finally restored the lock's CLOEXEC
+        # flag as this exception propagated, so ownership stays intact.
+        return _fail("start outcome unconfirmed: the starter exceeded its "
+                     "time bound and the service may have started",
+                     "failed_start_unconfirmed")
     except (OSError, subprocess.SubprocessError, LifecycleError) as e:
-        return _fail("start failed: %s" % e)
+        return _fail("start failed: %s" % e, "failed_start")
     # s6-svc -u returns as soon as the request lands; supervise spawns the
     # process moments later, so ONE immediate state read races the spawn
     # (measured in Docker acceptance, Task 11: wake reported "start issued
@@ -924,7 +1018,10 @@ def start_if_down(fd, reason="explicit", config=None, service=None):
         os.environ.get("PALWARDEN_WAKE_START_TIMEOUT_S", "10"))
     while service_state(service) != "running":
         if time.monotonic() >= start_deadline:
-            return _fail("start issued but the service is not running")
+            # Uncertain: the start command succeeded but the outcome is not
+            # observed. Callers must treat this as UNKNOWN, never retry.
+            return _fail("start issued but the service is not running",
+                         "failed_start_unconfirmed")
         time.sleep(0.25)
     # R5b (Sol review): the start is confirmed — rotate the generation so
     # sibling wakes fenced against the old generation die at their own
@@ -939,7 +1036,11 @@ def start_if_down(fd, reason="explicit", config=None, service=None):
                          "alive until expiry\n" % e)
     ready = _readiness()
     if ready == "unverified" and service_state(service) != "running":
-        return _fail("readiness unconfigured and the service is no longer confirmed running")
+        # Uncertain again: readiness was never configured and the service is
+        # no longer confirmed running. UNKNOWN territory, never a clean fail
+        # that invites an automatic retry.
+        return _fail("readiness unconfigured and the service is no longer "
+                     "confirmed running", "failed_start_unconfirmed")
     if ready == "healthy":
         _notify("wake", "wake (%s): server started, REST ready" % reason)
     elif ready == "unverified":
@@ -947,8 +1048,11 @@ def start_if_down(fd, reason="explicit", config=None, service=None):
     else:
         _notify("wake", "wake (%s): server started but readiness check FAILED" % reason)
         return {"status": "error", "readiness": ready,
+                "code": "failed_readiness",
                 "message": "service started but readiness failed within the bound"}
     return {"status": "started", "readiness": ready,
+            "code": "start_ready" if ready == "healthy"
+                    else "start_readiness_unverified",
             "message": "service started; readiness %s" % ready}
 
 

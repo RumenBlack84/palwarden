@@ -49,6 +49,20 @@ RUN apt-get update \
        fi \
     && rm -rf /var/lib/apt/lists/*
 
+# Wake-connect group (Discord player-initiated wake, spec C3): fixed GID
+# 10001, collision-rejecting — if the base image ever ships the name or the
+# number, the build FAILS rather than silently renumbering the identity the
+# wake socket's group ownership depends on. `steam` joins it as a
+# SUPPLEMENTARY member so the wake daemon (running as steam) can chgrp the
+# socket it owns to wake-connect; the bot container ships its own 10001.
+RUN set -eu; \
+    if getent group wake-connect >/dev/null 2>&1 || getent group 10001 >/dev/null 2>&1; then \
+      echo "FATAL: group wake-connect or GID 10001 already exists in the base image; refusing a colliding identity." >&2; \
+      exit 1; \
+    fi; \
+    groupadd --system -g 10001 wake-connect; \
+    usermod -aG wake-connect steam
+
 # s6-overlay: small, container-native process supervisor.
 ADD https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-noarch.tar.xz /tmp/
 ADD https://github.com/just-containers/s6-overlay/releases/download/v${S6_OVERLAY_VERSION}/s6-overlay-x86_64.tar.xz /tmp/
@@ -170,6 +184,7 @@ RUN chmod +x \
         /etc/s6-overlay/s6-rc.d/backup-auto/run \
         /etc/s6-overlay/s6-rc.d/palworld-knock/run \
         /etc/s6-overlay/s6-rc.d/idle-watch/run \
+        /etc/s6-overlay/s6-rc.d/wake-api/run \
     && (chmod +x /usr/local/sbin/palworld-* /usr/local/sbin/palwarden-* \
         /usr/local/bin/palworld-config-parser 2>/dev/null || true) \
     && install -d -o steam -g steam \
@@ -182,6 +197,7 @@ RUN chmod +x \
         /opt/palworld/config-snapshots \
         /opt/palworld/backups \
     && install -d -o root -g steam -m 0750 /var/lib/palwarden-ops \
+    && install -d -o steam -g wake-connect -m 0750 /run/palwarden-wake \
     && install -d -o steam -g steam -m 0700 \
         /var/lib/palworld/uploads \
     && install -d -o root -g root -m 0700 \

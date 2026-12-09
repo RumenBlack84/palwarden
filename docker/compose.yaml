@@ -84,10 +84,10 @@ services:
       # The ops file on the palwarden-ops volume is the source of truth from
       # then on — the browser panel owns it, and a changed value here does NOT
       # override a saved one on the next `up`. Delete the file (or the volume)
-      # to re-seed. Defaults: idle OFF (opt-in), knock ON.
+      # to re-seed. Defaults: idle and knock both OFF (opt-in).
       IDLE_TIMEOUT: ${IDLE_TIMEOUT:-0}              # minutes idle before stop; 0 = disabled
       IDLE_CHECK_INTERVAL: ${IDLE_CHECK_INTERVAL:-60}  # seconds between eligibility ticks
-      KNOCK_ENABLED: ${KNOCK_ENABLED:-true}         # UDP wake listener on the game port
+      KNOCK_ENABLED: ${KNOCK_ENABLED:-false}        # UDP wake listener (unavailable with Discord wake)
       KNOCK_COOLDOWN: ${KNOCK_COOLDOWN:-600}        # seconds between knock wakes
       KNOCK_TOKEN: ${KNOCK_TOKEN:-}                 # empty = open doorbell; never baked in the image
       # The ops file + cooldown live on their own volume (the image default

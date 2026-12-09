@@ -22,10 +22,12 @@ import contextlib
 import fcntl
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
 import secrets
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -41,6 +43,7 @@ import palwarden_archive as archive  # noqa: E402
 import palwarden_jobs as jobs  # noqa: E402
 import palwarden_lifecycle as lc  # noqa: E402
 import palwarden_ops as ops  # noqa: E402
+import palwarden_wake as wake  # noqa: E402
 
 SBIN = Path(os.environ.get("PALWARDEN_SBIN_DIR", "/usr/local/sbin"))
 ENGINE_ENV = Path(os.environ.get("PALWORLD_ENGINE_ENV", "/etc/palworld/engine.env"))
@@ -372,15 +375,52 @@ def validate_message(params: dict) -> str | None:
 
 # --- wake fence + ops-config validation (spec §4.4, §7.2, plan Task 8) ------
 
-# The two fields the API mints at wake admission. Exported so palwarden-webui
-# can refuse a caller that supplies them: they bind a wake to a moment in the
-# lifecycle's timeline, and only the server can know that moment truthfully.
-WAKE_INTERNAL_FIELDS = frozenset({"wake_generation", "wake_expires_at"})
+# The six v2 fields the API mints at wake admission (spec 10.2). Exported so
+# palwarden-webui can refuse a caller that supplies any of them, even null:
+# they bind a wake to one moment in one host boot's timeline, and only the
+# server can know that moment truthfully.
+WAKE_INTERNAL_FIELDS = wake.WAKE_INTERNAL_KEYS
 # How long an admitted wake stays executable. Short on purpose: it is a
 # freshness window, not a queue allowance — a wake that waits longer than
 # this behind other work is stale and must fail rather than start late.
 WAKE_EXPIRY_SECONDS = 15
 WAKE_GENERATION_RE = re.compile(r"^[0-9a-f]{32}$")
+
+# --- the wake result collector (S1c2) ----------------------------------------
+# The machine interface (`palworld-knock wake --json`) answers with exactly
+# one version-1 result object on stdout. The child is a boundary, not a
+# colleague: its stdout is parsed under a hard byte bound, its stderr is
+# discarded outright, and NOTHING it prints — nor its argv, nor any exception
+# it provokes — is ever appended to the job record. What a wake job persists
+# is a validated `wake_result` (the shared schema dict) plus a
+# `wake_diagnostic` token drawn from the fixed allowlist below; the token
+# classifies the *consumer's* path (transport, schema, exit correlation) and
+# is never derived from child output or exception text.
+WAKE_READ_CHUNK = 4096
+WAKE_RESULT_READ_BOUND = wake.RESULT_MAX_BYTES + 64  # 4096 + constant overhead
+# rc0 statuses per palworld-knock's _MACHINE_RC; a refused_busy rides
+# EX_BUSY (75) and a usage failure EX_USAGE (64) as explicit CLI overrides;
+# refused/failed/unknown map to 65/1/1 through the table.
+WAKE_RC0_STATUSES = frozenset(("ready", "started_unverified",
+                               "already_running", "starting", "cooldown"))
+WAKE_DIAGNOSTICS = frozenset((
+    "wake_ok",                    # validated result, exit consistent
+    "wake_fence_refused",         # pre-spawn fence refusal
+    "wake_state_unreadable",      # pre-spawn lifecycle state failure
+    "wake_validation_failed",     # pre-spawn param revalidation refusal
+    "wake_spawn_failed",          # Popen failed: the CLI never ran
+    "wake_timeout",               # deadline hit: outcome unknowable
+    "wake_read_error",            # stdout read failed mid-stream
+    "wake_child_lost",            # signalled / no exit status
+    "wake_no_result",             # clean exit, no result line
+    "wake_malformed_result",      # not one strict schema-valid object
+    "wake_oversized_result",      # stdout exceeded the read bound
+    "wake_invalid_encoding",      # stdout was not valid UTF-8
+    "wake_exit_mismatch",         # result and exit code contradict
+    "wake_cancelled",             # BaseException mid-collection
+    "wake_internal_error",        # unexpected consumer failure
+    "wake_orphaned",              # worker died with the job running
+))
 
 # Wrapped disruptive actions: action -> lifecycle operation class, for the
 # state marker jobd records around service-mutating maintenance (spec §4.4).
@@ -442,6 +482,43 @@ def validate_wake_expiry(params: dict) -> int | None:
             or not (0 <= value <= 4_294_967_295)):
         raise ValueError("wake_expires_at must be an integer epoch-seconds "
                          "value 0-4294967295")
+    return value
+
+
+# The three v2-only fields (spec 10.2). Optional at VALIDATION time for the
+# same reason as the v1 pair — the API validates the caller's params before
+# it mints the fence — but execution requires the complete tuple:
+# _wake_fence_refusal refuses anything partial or legacy outright.
+
+def validate_wake_fence_version(params: dict) -> int | None:
+    if ("wake_fence_version" not in params
+            or params.get("wake_fence_version") is None):
+        return None
+    value = params["wake_fence_version"]
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or value != wake.WAKE_FENCE_VERSION):
+        raise ValueError("wake_fence_version must be the integer 2")
+    return value
+
+
+def validate_wake_boot_id(params: dict) -> str | None:
+    if "wake_boot_id" not in params or params.get("wake_boot_id") is None:
+        return None
+    value = params["wake_boot_id"]
+    if not isinstance(value, str) or not wake.BOOT_ID_RE.fullmatch(value):
+        raise ValueError("wake_boot_id must be a canonical lowercase boot UUID")
+    return value
+
+
+def validate_wake_boottime(params: dict, key: str) -> int | None:
+    if key not in params or params.get(key) is None:
+        return None
+    value = params[key]
+    # Same plain-int rule as the shared validator: no bool, no float, no
+    # string, nothing outside the signed-64-bit range.
+    if (isinstance(value, bool) or not isinstance(value, int)
+            or not (0 <= value <= wake.INT64_MAX)):
+        raise ValueError(f"{key} must be an integer 0-{wake.INT64_MAX}")
     return value
 
 
@@ -1060,17 +1137,31 @@ def _argv_backup_delete(params: dict) -> list[list[str]]:
 
 def _argv_server_wake(params: dict) -> list[list[str]]:
     """Fixed argv for the fenced wake. No option slot is caller-addressable:
-    reason is validated text, and the fence pair is the exact values the API
-    minted (re-validated here from the job file, which is untrusted input).
+    reason is validated text, and the v2 fence tuple is the exact values the
+    API minted (re-validated from the job file — untrusted input — by
+    _wake_fence_refusal before this ever runs). The flag spellings are the
+    contract shared with palworld-knock's parser and the tests:
+    --fence-version --fence-generation --fence-expires-at --fence-boot-id
+    --fence-admitted-boottime-ns --fence-expires-boottime-ns, in this order.
     An absent reason lets wake's own default stand, same convention as
-    --wait/--message elsewhere.
+    --wait/--message elsewhere. `--json` is FIXED, never a caller option:
+    the machine interface is the only interface jobd's wake collector can
+    consume (S1c2), and it sits after the reason so a value that somehow
+    began with "--" could never be re-read as a flag by wake's parser.
     """
     argv = [str(SBIN / "palworld-knock"), "wake"]
     reason = params.get("reason")
     if reason:
         argv += ["--reason", reason]
-    argv += ["--fence-generation", params["wake_generation"],
-             "--fence-expires-at", str(params["wake_expires_at"])]
+    argv += ["--json",
+             "--fence-version", str(params["wake_fence_version"]),
+             "--fence-generation", params["wake_generation"],
+             "--fence-expires-at", str(params["wake_expires_at"]),
+             "--fence-boot-id", params["wake_boot_id"],
+             "--fence-admitted-boottime-ns",
+             str(params["wake_admitted_boottime_ns"]),
+             "--fence-expires-boottime-ns",
+             str(params["wake_expires_boottime_ns"])]
     return [argv]
 
 
@@ -1124,11 +1215,14 @@ ACTIONS: dict[str, dict] = {
                               "params": ("settings",)},
     # The explicit wake (spec §4.3, §4.4): non-disruptive (it only ever starts
     # a confirmed-stopped server, idempotently) but fence-bound. `reason` is
-    # the operator's text; `wake_generation`/`wake_expires_at` are minted by
-    # the API at admission — recognised here so the worker can re-validate
-    # them, refused at admission when a caller tries to supply them.
+    # the operator's text; the six v2 fence fields are minted by the API at
+    # admission — recognised here so the worker can re-validate them, refused
+    # at admission when a caller tries to supply them.
     "server_wake": {"argv": _argv_server_wake, "disruptive": False,
-                    "params": ("reason", "wake_generation", "wake_expires_at")},
+                    "params": ("reason", "wake_fence_version",
+                               "wake_generation", "wake_expires_at",
+                               "wake_boot_id", "wake_admitted_boottime_ns",
+                               "wake_expires_boottime_ns")},
 }
 
 
@@ -1191,8 +1285,14 @@ def validate_params(action: str, params: dict) -> tuple[dict | None, str | None]
             normalised["settings"] = validate_ops_settings(params)
         if action == "server_wake":
             normalised["reason"] = validate_reason(params)
+            normalised["wake_fence_version"] = validate_wake_fence_version(params)
             normalised["wake_generation"] = validate_wake_generation(params)
             normalised["wake_expires_at"] = validate_wake_expiry(params)
+            normalised["wake_boot_id"] = validate_wake_boot_id(params)
+            normalised["wake_admitted_boottime_ns"] = validate_wake_boottime(
+                params, "wake_admitted_boottime_ns")
+            normalised["wake_expires_boottime_ns"] = validate_wake_boottime(
+                params, "wake_expires_boottime_ns")
         if action in ("graceful_restart", "graceful_stop", "update_apply",
                       "engine_save_apply_restart", "settings_save_apply_restart",
                       "backup_restore"):
@@ -1433,33 +1533,380 @@ def _wake_fence_refusal(params: dict) -> str | None:
     """Execution-time fence check in jobd, BEFORE the wake command runs.
 
     The same fence `palworld-knock wake` re-checks under lifecycle ownership;
-    this half keeps a stale request from even spawning a process. A job that
-    never went through admission (no minted fence) is refused outright.
-    Expiry is checked first because it is the cheaper, clock-only test;
-    state problems (unreadable, non-idle, rotated generation) all refuse
-    without starting.
+    this half keeps a stale request from even spawning a process. The job file
+    is untrusted input, so the full v2 tuple goes through the shared pure
+    validator (spec 10.2) against freshly read clocks, boot identity and
+    lifecycle state. A job that never went through admission (no minted
+    fence), a legacy epoch-only (v1) tuple, or any partial tuple is refused
+    outright — never upgraded with a fresh deadline. BOOTTIME is read LAST:
+    the state and boot-identity reads above it may be slow, and the elapsed
+    deadline is authoritative over any wall-clock reading. Returns a stable
+    refusal CODE (never bounded prose, and never exception text — the
+    readers keep their cause on WakeFenceError.__cause__); the caller maps
+    fence codes through the shared bounded text and the state failure to a
+    fixed sentence, so a raw LifecycleError can never reach a job record.
     """
-    if (params.get("wake_generation") is None
-            or params.get("wake_expires_at") is None):
-        # A hand-written or truncated job file that never went through
-        # admission: no fence means no freshness guarantee, and the wake
-        # would start on the queue's word alone. Refuse.
-        return ("wake request carries no server-minted fence "
-                "(generation/expiry); refusing to start without it")
-    now = int(time.time())
-    if now >= params["wake_expires_at"]:
-        return (f"wake request expired: admitted for a short window, reached "
-                f"at {now}, past its {params['wake_expires_at']} deadline")
+    fence = {k: params[k] for k in wake.WAKE_INTERNAL_KEYS
+             if params.get(k) is not None}
     try:
         state = lc.read_state()
-    except lc.LifecycleError as exc:
-        return f"lifecycle state unreadable, refusing to wake blind: {exc}"
-    if state["status"] != "idle":
-        return f"lifecycle status is {state['status']}, not idle; wake refused"
-    if state["generation"] != params["wake_generation"]:
-        return ("lifecycle generation changed since this wake was admitted "
-                "(maintenance ran, or the runtime restarted); wake refused")
-    return None
+    except lc.LifecycleError:
+        return "state_unreadable"
+    if state.get("status") not in ("idle", "active", "stopping"):
+        # A missing state file reads back as status "unknown", not as an
+        # exception. That is an unreadable world, not a fence that happens
+        # to be non-idle: fail closed as the state failure so the typed
+        # result says what is actually wrong (and a wake is never started
+        # against a world we cannot inspect).
+        return "state_unreadable"
+    try:
+        boot_id = wake.read_boot_id()
+        now_epoch = wake.read_epoch_seconds()
+        now_boottime = wake.read_boottime_ns()
+    except wake.WakeFenceError as exc:
+        return exc.code
+    code = wake.validate_fence(
+        fence, now_epoch=now_epoch, now_boottime_ns=now_boottime,
+        current_boot_id=boot_id, current_generation=state["generation"],
+        lifecycle_status=state["status"])
+    return code
+
+
+# --- the wake execution path (S1c2) ------------------------------------------
+
+def _wake_unknown_result():
+    """The conservative result for any unknowable wake outcome."""
+    return wake.build_result("unknown", "unknown_outcome")
+
+
+def _persist_wake_fence_refusal(job_id: str, code: str, *,
+                                terminal: bool = False) -> int:
+    """Persist a pre-spawn fence refusal; return its exit code.
+
+    Shared by _execute_wake and run_job's validation branch so a fence-shaped
+    invalid job is classified exactly as the CLI would classify it
+    (refused/refused_fence, EX_DATAERR) instead of as a generic usage
+    failure — the bounded text comes from the shared refusal table, never
+    from the validator's untrusted message.
+    """
+    if code == "state_unreadable":
+        # Pre-spawn, definite: we refused because we could not read the
+        # world. Fixed sentence, never the exception text.
+        _persist_wake_result(
+            job_id, wake.build_result("failed", "failed_state_unreadable"),
+            "wake_state_unreadable",
+            "refused: lifecycle state unreadable, refusing to wake blind\n",
+            1, terminal=terminal)
+        return 1
+    _persist_wake_result(
+        job_id, wake.build_result("refused", "refused_fence"),
+        "wake_fence_refused", f"refused: {wake.refusal_text(code)}\n",
+        lc.EX_DATAERR, terminal=terminal)
+    return lc.EX_DATAERR
+
+
+def _expected_wake_rc(status: str, code: str) -> int:
+    """The exit code palworld-knock's machine mode must have used.
+
+    Mirrors the CLI's traced table, not an invented one: _MACHINE_RC maps
+    the five rc0 statuses to 0 and refused/failed/unknown to 65/1/1;
+    _emit_machine's explicit overrides put refused_busy at EX_BUSY (75)
+    and failed_usage at EX_USAGE (64). Anything else is a contradiction.
+    """
+    if status in WAKE_RC0_STATUSES:
+        return 0
+    if status == "refused":
+        return lc.EX_BUSY if code == "refused_busy" else lc.EX_DATAERR
+    if status == "failed":
+        return lc.EX_USAGE if code == "failed_usage" else 1
+    return 1
+
+
+def _parse_wake_result(buf: bytes):
+    """Parse exactly one strict version-1 result object, or raise ValueError.
+
+    Strict in every direction the CLI's producer is strict: valid UTF-8, no
+    duplicate keys, no NaN/Infinity constants, exactly one JSON object and
+    nothing else, then the shared schema validator. Receipt states
+    (accepted/processing) belong to the queue protocol, never to a CLI
+    execution outcome, so they are rejected here too.
+    """
+    def _no_dup_pairs(pairs):
+        seen = set()
+        for key, _ in pairs:
+            if key in seen:
+                raise ValueError("duplicate JSON key")
+            seen.add(key)
+        return dict(pairs)
+
+    def _no_constants(_name):
+        raise ValueError("non-finite JSON constant")
+
+    try:
+        text = buf.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("invalid UTF-8") from None
+    try:
+        obj = json.loads(text.strip(), object_pairs_hook=_no_dup_pairs,
+                         parse_constant=_no_constants)
+    except (ValueError, TypeError):
+        raise ValueError("not one JSON object") from None
+    if not isinstance(obj, dict):
+        raise ValueError("not a JSON object")
+    if obj.get("status") in ("accepted", "processing"):
+        raise ValueError("receipt state is not an execution outcome")
+    # validate_result is pure and never raises: None means valid, anything
+    # else is one bounded RESULT_REFUSAL_CODES token. Honour that contract —
+    # a token is a violation, and neither the token nor the raw object may
+    # escape through the exception text.
+    if wake.validate_result(obj) is not None:
+        raise ValueError("schema-invalid result")
+    return obj
+
+
+def _collect_wake_result(argv: list[str], env: dict | None = None,
+                         pass_fds: tuple = ()):
+    """Run the wake CLI and return (exit_code, retained_stdout, flags).
+
+    The wake-specific collector. stdout is read under a hard byte bound:
+    at most WAKE_RESULT_READ_BOUND bytes are ever *retained*; once the bound
+    is hit the pipe is still drained (so a chatty child cannot deadlock on
+    a full pipe) but nothing more is kept. stderr goes to DEVNULL — it is
+    discarded, never merged. The step deadline is enforced with select even
+    while the child is silent, and the owned child is killed and waited in
+    every exit path, including cancellation. No unbounded capture, no
+    wait-before-drain: the child's own stdout/stderr are real pipes/DEVNULL,
+    so an inherited jobd pipe cannot hang us either. The child runs in its
+    own process group (start_new_session), so the kill on timeout or
+    cancellation takes the whole owned subtree — a CLI that is itself a
+    script must not leave a grandchild mid-start — and nothing outside that
+    group is ever signalled.
+    """
+    proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            env=env, pass_fds=pass_fds,
+                            start_new_session=True)
+    deadline = time.monotonic() + STEP_TIMEOUT
+    buf = bytearray()
+    # rc is bound BEFORE the try: a cancellation or error during the read
+    # loop must reach the finally (kill + wait + close) without a NameError
+    # masking it and skipping the kill.
+    rc = None
+    timed_out = False
+    oversized = False
+    read_error = False
+    try:
+        try:
+            fd = proc.stdout.fileno()
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    timed_out = True
+                    break
+                try:
+                    ready, _, _ = select.select([fd], [], [], min(left, 5.0))
+                except InterruptedError:
+                    continue
+                except OSError:
+                    read_error = True
+                    break
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(fd, WAKE_READ_CHUNK)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    read_error = True
+                    break
+                if not chunk:
+                    break
+                if len(buf) + len(chunk) <= WAKE_RESULT_READ_BOUND:
+                    buf += chunk
+                else:
+                    # Past the bound: keep draining to EOF so the child never
+                    # blocks, but retain nothing further.
+                    oversized = True
+            while rc is None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    timed_out = True
+                    break
+                try:
+                    rc = proc.wait(timeout=min(left, 5.0))
+                except subprocess.TimeoutExpired:
+                    continue
+        except OSError:
+            # A transport failure on OUR OWN child after a successful spawn
+            # (fileno/read/wait plumbing): the CLI may have run, so this is
+            # an unknowable outcome — never re-raised as a spawn failure.
+            read_error = True
+    finally:
+        if timed_out or rc is None:
+            # Kill the whole owned process group first: the CLI is a script,
+            # and killing only the direct child could orphan a grandchild
+            # that is mid-start. The group exists precisely for this kill.
+            with contextlib.suppress(OSError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                proc.kill()
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            rc = proc.wait()
+        if timed_out or rc is None:
+            # Second sweep after the direct child is reaped: a grandchild
+            # forked while the first group signal was being generated can
+            # escape it, but it stays a member of OUR session's group (the
+            # pgid equals the child's pid), so one more targeted group kill
+            # catches it. Nothing outside the owned group is ever signalled.
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(OSError):
+            if proc.stdout is not None:
+                proc.stdout.close()
+    return rc, bytes(buf), {"timed_out": timed_out, "oversized": oversized,
+                            "read_error": read_error}
+
+
+def _interpret_wake_result(exit_code, buf: bytes, flags: dict):
+    """Correlate the collected bytes with the exit code; never raise.
+
+    Returns (result_dict, diagnostic, exit_code_to_record). Transport
+    failures, malformed payloads and exit/result contradictions all collapse
+    to the conservative unknown — a wake whose outcome cannot be *proved* is
+    never reported as ready, and never reported as a definitive failure
+    either, because the start may have happened.
+    """
+    def unknown(diag, code="unknown_outcome"):
+        return _wake_unknown_result(), diag, 1
+
+    if flags.get("timed_out"):
+        return unknown("wake_timeout")
+    if flags.get("oversized"):
+        return unknown("wake_oversized_result")
+    if flags.get("read_error"):
+        return unknown("wake_read_error")
+    if exit_code is None or exit_code < 0:
+        # Signalled (or no status at all): the child died mid-flight.
+        return unknown("wake_child_lost")
+    if not buf:
+        return unknown("wake_no_result")
+    try:
+        result = _parse_wake_result(buf)
+    except ValueError:
+        if any(byte >= 0x80 for byte in buf):
+            # A decode failure is its own fixed diagnostic; a parse failure
+            # on pure ASCII is plain malformed content.
+            try:
+                buf.decode("utf-8")
+            except UnicodeDecodeError:
+                return unknown("wake_invalid_encoding")
+        return unknown("wake_malformed_result")
+    if _expected_wake_rc(result["status"], result["code"]) != exit_code:
+        return unknown("wake_exit_mismatch")
+    return result, "wake_ok", exit_code
+
+
+def _persist_wake_result(job_id: str, result: dict, diagnostic: str | None,
+                         output: str, exit_code: int,
+                         terminal: bool = False) -> None:
+    """Atomically store the typed result + diagnostic + safe output.
+
+    One update_job call writes the result slot, the diagnostic token and the
+    fixed output together (and the terminal state when the caller is the
+    last writer), so a crash between writes can never leave a wake job
+    holding a result that disagrees with its output. The output argument is
+    always code-only text this module built; nothing child-derived rides in.
+    """
+    fields = {"wake_result": result, "wake_diagnostic": diagnostic,
+              "output": output}
+    if terminal:
+        fields.update(state="succeeded" if exit_code == 0 else "failed",
+                      exit_code=exit_code, finished_at=int(time.time()))
+    jobs.update_job(job_id, **fields)
+
+
+def _finalize_wake(job_id: str, diagnostic: str, output: str) -> None:
+    """Terminal unknown for a wake job from an outer handler (best effort)."""
+    try:
+        jobs.update_job(
+            job_id, output=output, wake_result=_wake_unknown_result(),
+            wake_diagnostic=diagnostic if diagnostic in WAKE_DIAGNOSTICS
+            else "wake_internal_error",
+            state="failed", exit_code=1, finished_at=int(time.time()))
+    except Exception:  # noqa: BLE001 - the job file may genuinely be gone
+        pass
+
+
+def _finalize_wake_transport(job_id: str, diagnostic: str) -> None:
+    """Best-effort safe terminal record when collection was cut short.
+
+    Used on cancellation/unexpected failure inside _execute_wake. Failure
+    to persist is swallowed on purpose: the job stays `running` and the
+    next worker's reap finishes it as unknown. Nothing here ever re-runs
+    the wake.
+    """
+    try:
+        jobs.update_job(
+            job_id, output="wake aborted; outcome unknown\n",
+            wake_result=_wake_unknown_result(), wake_diagnostic=diagnostic,
+            state="failed", exit_code=1, finished_at=int(time.time()))
+    except Exception:  # noqa: BLE001 - best effort; reap will finish the job
+        pass
+
+
+def _execute_wake(job_id: str, params: dict, env: dict | None = None,
+                  pass_fds: tuple = ()) -> int:
+    """The whole wake execution path: fence, fixed argv, collector, persist.
+
+    Bypasses _run_commands/_run_step entirely — the generic collector
+    appends raw merged child streams, which is exactly what a wake job must
+    never persist. Returns the exit code for run_job's terminal update; the
+    typed result is persisted here, in the same or an earlier write.
+    """
+    try:
+        # Wake processing boundary: a queue file is untrusted, so any
+        # pre-existing output OR result slot is replaced, never appended to
+        # or left recognized as valid while this worker is mid-flight.
+        jobs.update_job(job_id, output="", wake_result=None,
+                        wake_diagnostic=None)
+        code = _wake_fence_refusal(params)
+        if code is not None:
+            return _persist_wake_fence_refusal(job_id, code)
+        argv = _argv_server_wake(params)[0]
+        try:
+            exit_code, buf, flags = _collect_wake_result(
+                argv, env=env, pass_fds=pass_fds)
+        except OSError:
+            # Popen itself failed: the CLI never ran, so this is a definite
+            # pre-execution failure, not an unknown outcome. Fixed code,
+            # never the OSError text.
+            _persist_wake_result(
+                job_id, wake.build_result("failed", "failed_internal"),
+                "wake_spawn_failed", "wake: failed failed_internal\n", 1)
+            return 1
+        result, diagnostic, record_code = _interpret_wake_result(
+            exit_code, buf, flags)
+        if diagnostic == "wake_ok":
+            output = "wake: %s %s\n" % (result["status"], result["code"])
+        else:
+            output = "wake: %s %s (%s)\n" % (result["status"],
+                                             result["code"], diagnostic)
+        _persist_wake_result(job_id, result, diagnostic, output, record_code)
+        return record_code
+    except BaseException:
+        # Cancellation (KeyboardInterrupt/SystemExit) or any unexpected
+        # consumer failure: record unknown best-effort, then let the
+        # exception continue as control flow. Never a retry, never a
+        # re-execution, never raw text. Ordinary exceptions are subclasses
+        # of Exception; cancellation types are not — `is not Exception`
+        # alone would mislabel a ValueError as a cancellation.
+        exc_type = sys.exc_info()[0]
+        _finalize_wake_transport(
+            job_id,
+            "wake_internal_error"
+            if (exc_type is not None and issubclass(exc_type, Exception))
+            else "wake_cancelled")
+        raise
 
 
 def _scrub_config_token(job_id: str) -> None:
@@ -1561,14 +2008,16 @@ def _execute_job(job_id: str, action: str, params: dict,
             return 1
         jobs.append_output(job_id, "wrote the ops config\n")
 
-    # The wake fence's jobd half: refuse an expired or generation-stale
-    # request before even spawning palworld-knock. (wake re-checks under
-    # ownership; this half keeps the queue honest about *why* it refused.)
+    # The whole wake path (S1c2): fence, fixed --json argv, the bounded
+    # collector and sanitized typed persistence live in _execute_wake. It
+    # must never fall through to _run_commands below — the generic collector
+    # appends raw merged child streams and names argv in its timeout text,
+    # which is exactly what a wake job may not persist. _execute_wake runs
+    # the jobd fence half itself before spawning (refusing expired or
+    # generation-stale requests pre-spawn) and records every refusal as a
+    # typed result with bounded text.
     if action == "server_wake":
-        refusal = _wake_fence_refusal(params)
-        if refusal is not None:
-            jobs.append_output(job_id, f"refused: {refusal}\n")
-            return 1
+        return _execute_wake(job_id, params, env=env, pass_fds=pass_fds)
 
     # The backup family runs under the shared save-backup lock, so a panel action
     # and the scheduled `--if-due --prune` tick can never overlap; everything else
@@ -1615,6 +2064,33 @@ def run_job(job: dict) -> int:
     action = job.get("action")
     params, error = validate_params(action, job.get("params") or {})
     if error is not None:
+        if action == "server_wake":
+            # A job that CLAIMS a fence protocol version but whose fence is
+            # invalid (wrong version, bad types, partial v2) must be
+            # classified exactly as the CLI would refuse it —
+            # refused/refused_fence — not as a generic usage failure. A job
+            # that never claimed a version never went through v2 admission
+            # at all: that is a smuggled/invalid payload (failed_usage),
+            # and legacy epoch-only tuples are caught by the execution-time
+            # fence (they pass queue validation intact).
+            raw = job.get("params")
+            raw = raw if isinstance(raw, dict) else {}
+            if "wake_fence_version" in raw:
+                fence_code = _wake_fence_refusal(raw)
+                if fence_code is not None:
+                    return _persist_wake_fence_refusal(job_id, fence_code,
+                                                       terminal=True)
+            # The validator's message echoes untrusted parameter names and
+            # values (an unknown key is reported by name); a wake job
+            # persists only the fixed refusal. This is a definite pre-spawn
+            # failure — the CLI never ran — so failed_usage (the CLI's own
+            # code for a malformed invocation) is truthful, never unknown.
+            _persist_wake_result(
+                job_id, wake.build_result("failed", "failed_usage"),
+                "wake_validation_failed",
+                "wake: refused invalid parameters\n", lc.EX_USAGE,
+                terminal=True)
+            return lc.EX_USAGE
         jobs.append_output(job_id, f"refused: {error}\n")
         # Scrub BEFORE the terminal update: if the worker dies between the
         # two, the job is still `running` and reap_orphans will finish the
@@ -1720,6 +2196,20 @@ def reap_orphans() -> int:
     reaped = 0
     for job in jobs.list_jobs(limit=1000):
         if job.get("state") == "running":
+            if job.get("action") == "server_wake":
+                # An interrupted wake's outcome is unknowable: the start may
+                # have happened. Never re-run it, never trust a result slot
+                # the (untrusted) queue file may have carried, and never
+                # append generic text to its output — replace the whole
+                # record with the fixed unknown in one atomic write.
+                jobs.update_job(
+                    job["id"],
+                    output="wake interrupted; outcome unknown\n",
+                    wake_result=_wake_unknown_result(),
+                    wake_diagnostic="wake_orphaned",
+                    state="failed", exit_code=1, finished_at=int(time.time()))
+                reaped += 1
+                continue
             jobs.append_output(job["id"], "worker restarted; this job did not finish\n")
             _scrub_config_token(job["id"])   # before the terminal update
             jobs.update_job(job["id"], state="failed", exit_code=1, finished_at=int(time.time()))
@@ -1749,6 +2239,14 @@ def poll_once() -> None:
             return
         run_job(job)
     except Exception:  # noqa: BLE001 - one bad job must not stop the queue
+        if job is not None and job.get("action") == "server_wake":
+            # A wake's internal error must not print a traceback (it can
+            # carry argv, paths and child context) nor append generic text
+            # naming the failure: finalize the typed unknown best-effort
+            # (never a retry) and move on to the next poll.
+            _finalize_wake(job["id"], "wake_internal_error",
+                           "wake aborted; outcome unknown\n")
+            return
         # A job file that vanished between claim and completion makes
         # append_output/update_job raise KeyError. Letting that escape would
         # end the worker's loop and silently stop the whole queue draining, so

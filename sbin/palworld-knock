@@ -32,137 +32,384 @@ from pathlib import Path
 sys.path.insert(0, "/usr/local/lib")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import palwarden_lifecycle as lc  # noqa: E402
+import palwarden_wake as wake  # noqa: E402
 
 USAGE = """\
-usage: palworld-knock wake [--reason TEXT]
-       palworld-knock wake [--fence-generation HEX32 --fence-expires-at EPOCH]
+usage: palworld-knock wake [--reason TEXT] [--json]
+       palworld-knock wake [--fence-version 2 --fence-generation HEX32
+                           --fence-expires-at EPOCH --fence-boot-id UUID
+                           --fence-admitted-boottime-ns NS
+                           --fence-expires-boottime-ns NS]
        palworld-knock daemon [--port PORT]
 
 wake: wake the game server if it is confirmed stopped (idempotent:
 already-up or cooldown are successful no-ops; maintenance/busy is refused,
 never queued).
 
-The --fence-* pair is minted by the API at admission (spec §4.4): the wake
-re-checks, under lifecycle ownership and before touching anything, that the
-request has not expired and the lifecycle is still idle on that exact
-generation.  Both flags or neither; a stale fence is a refusal (65), never a
-start.
+--json selects the machine interface (spec §5): exactly one bounded
+version-1 result object on stdout ({version, status, code,
+retry_after_seconds?} from fixed allowlists — never messages, paths, argv
+or exception text), nothing on stderr, and the same exit codes as human
+mode. It combines with --reason and the fence flags.
 
-daemon: supervised UDP knock listener.  Production binds the internal game
+The --fence-* flags are the v2 tuple minted by the API at admission
+(spec 10.2): the wake re-checks, under lifecycle ownership and before
+touching anything, that the request has not expired on EITHER clock, belongs
+to THIS host boot, and the lifecycle is still idle on that exact
+generation. Claiming a fence means supplying ALL six flags (a usage error
+otherwise; a legacy epoch-only pair is refused, never downgraded). A stale
+fence is a refusal (65), never a start.
+
+daemon: supervised UDP knock listener. Production binds the internal game
 port 8211; --port exists only for test fixtures.
 """
 
 MAX_REASON_LEN = 200
 FENCE_GENERATION_RE = re.compile(r"^[0-9a-f]{32}$")
 FENCE_EPOCH_RE = re.compile(r"^(0|[1-9][0-9]{0,9})$")
+FENCE_NS_RE = re.compile(r"^(0|[1-9][0-9]{0,18})$")
+# The complete v2 flag set, in argv order (the contract shared with
+# palwarden-jobd's _argv_server_wake and the tests).
+_FENCE_FLAGS = ("--fence-version", "--fence-generation", "--fence-expires-at",
+                "--fence-boot-id", "--fence-admitted-boottime-ns",
+                "--fence-expires-boottime-ns")
+
+# --- machine mode (S1c1): `wake --json` ----------------------------------------
+#
+# Exactly ONE version-1 result object on stdout for every path — success,
+# no-op, usage, fence, busy, refusal, failure — and nothing else on stdout
+# or stderr. Exit codes preserve the human meanings (a cooldown or
+# already-running no-op still exits 0; its JSON is never `ready`).
+# Incidental output produced during the ownership transaction (library
+# warnings, child diagnostics) is discarded at the OS level for the
+# transaction's duration — dup2 of /dev/null over fds 1/2, no in-memory
+# buffering — and the single JSON line is written to the real stdout only
+# after the descriptors are restored.
+
+_MACHINE_RC = {"ready": 0, "started_unverified": 0, "already_running": 0,
+               "starting": 0, "cooldown": 0, "refused": lc.EX_DATAERR,
+               "failed": 1, "unknown": 1}
+
+
+class _QuietStdio:
+    """Discard all fd-level stdout/stderr for the block (bounded: devnull)."""
+
+    def __enter__(self):
+        sys.stdout.flush()
+        sys.stderr.flush()
+        self._saved_out = os.dup(1)
+        self._saved_err = os.dup(2)
+        self._devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(self._devnull, 1)
+        os.dup2(self._devnull, 2)
+        return self
+
+    def __exit__(self, *exc):
+        # Flush through the redirected descriptors so buffered incidental
+        # text lands on devnull, never on the restored real stdout.
+        try:
+            sys.stdout.flush()
+        except Exception:
+            pass
+        try:
+            sys.stderr.flush()
+        except Exception:
+            pass
+        os.dup2(self._saved_out, 1)
+        os.dup2(self._saved_err, 2)
+        os.close(self._saved_out)
+        os.close(self._saved_err)
+        os.close(self._devnull)
+        return False
+
+
+def _emit_machine(status, code, retry=None, rc=None):
+    """Write the single machine result line to the real stdout, return rc."""
+    try:
+        result = wake.build_result(status, code, retry_after_seconds=retry)
+    except wake.WakeResultError:
+        # A mapping bug must never crash machine mode or leak detail: emit
+        # the truthful unknown outcome instead.
+        result = wake.build_result("unknown", "unknown_outcome")
+    sys.stdout.write(wake.result_json(result) + "\n")
+    sys.stdout.flush()
+    return _MACHINE_RC[result["status"]] if rc is None else rc
+
+
+def _machine_from_lifecycle(result):
+    """Map a start_if_down dict to (status, code, retry) — codes only.
+
+    Never parses the human message; anything unrecognized becomes a
+    truthful unknown: a non-dict result, a missing code, an unknown code,
+    or a code inconsistent with the status/readiness it accompanies (the
+    positive branches require the exact producer code, never a default).
+    """
+    if not isinstance(result, dict):
+        return ("unknown", "unknown_outcome", None)
+    status = result.get("status")
+    code = result.get("code")
+    if status == "started":
+        readiness = result.get("readiness")
+        if readiness == "healthy" and code == "start_ready":
+            return ("ready", "start_ready", None)
+        if readiness == "unverified" and code == "start_readiness_unverified":
+            return ("started_unverified", "start_readiness_unverified", None)
+        return ("unknown", "unknown_outcome", None)
+    if status == "already-running":
+        if code == "starting":
+            return ("starting", "starting", None)
+        if code == "already_running":
+            return ("already_running", "already_running", None)
+        return ("unknown", "unknown_outcome", None)
+    if status == "cooldown":
+        if code != "cooldown":
+            return ("unknown", "unknown_outcome", None)
+        retry = result.get("retry_after_seconds")
+        if (isinstance(retry, int) and not isinstance(retry, bool)
+                and 0 <= retry <= wake.RETRY_MAX_SECONDS):
+            return ("cooldown", "cooldown", retry)
+        return ("unknown", "unknown_outcome", None)
+    if status == "refused" and code in wake.WAKE_RESULT_STATUS_CODES["refused"]:
+        return ("refused", code, None)
+    if status == "error":
+        if code == "failed_start_unconfirmed":
+            # The start command succeeded but its outcome was never
+            # observed: unknown, never a definitive failure that invites
+            # an automatic second start. (This lifecycle code is
+            # deliberately NOT a machine `failed` member.)
+            return ("unknown", "unknown_start_outcome", None)
+        if code in wake.WAKE_RESULT_STATUS_CODES["failed"]:
+            return ("failed", code, None)
+    return ("unknown", "unknown_outcome", None)
 
 
 def _cmd_wake(argv):
+    # --json is detected before anything else is validated, so even
+    # invalid-argument responses stay structured. It can never collide with
+    # a value: --reason rejects values starting with "--" and every fence
+    # value is hex/UUID/numeric.
+    machine = "--json" in argv
+    json_seen = False
     reason = "explicit wake"
-    fence_gen = None
-    fence_exp = None
-    i = 0
-    while i < len(argv):
-        arg = argv[i]
-        if arg == "--reason":
-            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
-                sys.stderr.write("palworld-knock: --reason requires a value\n")
-                return lc.EX_USAGE
-            reason = argv[i + 1]
-            i += 2
-            continue
-        if arg == "--fence-generation":
-            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
-                sys.stderr.write(
-                    "palworld-knock: --fence-generation requires a value\n")
-                return lc.EX_USAGE
-            fence_gen = argv[i + 1]
-            i += 2
-            continue
-        if arg == "--fence-expires-at":
-            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
-                sys.stderr.write(
-                    "palworld-knock: --fence-expires-at requires a value\n")
-                return lc.EX_USAGE
-            fence_exp = argv[i + 1]
-            i += 2
-            continue
-        sys.stderr.write(USAGE)
-        return lc.EX_USAGE
-    if not reason or len(reason) > MAX_REASON_LEN or any(
-        ord(c) < 32 or ord(c) == 127 for c in reason
-    ):
-        sys.stderr.write(
-            "palworld-knock: --reason must be printable and at most %d characters\n"
-            % MAX_REASON_LEN
-        )
-        return lc.EX_USAGE
-    # The fence is all-or-nothing: half a freshness guarantee is none.
-    if (fence_gen is None) != (fence_exp is None):
-        sys.stderr.write(
-            "palworld-knock: --fence-generation and --fence-expires-at are "
-            "used together or not at all\n")
-        return lc.EX_USAGE
-    if fence_gen is not None:
-        if not FENCE_GENERATION_RE.fullmatch(fence_gen):
-            sys.stderr.write(
-                "palworld-knock: --fence-generation must be 32 lowercase hex "
-                "characters\n")
-            return lc.EX_USAGE
-        if not FENCE_EPOCH_RE.fullmatch(fence_exp):
-            sys.stderr.write(
-                "palworld-knock: --fence-expires-at must be a plain "
-                "non-negative integer of epoch seconds\n")
-            return lc.EX_USAGE
-        fence_exp = int(fence_exp)
+    # The v2 fence flags (spec 10.2), keyed by the job-param field each one
+    # carries. Claiming a fence means ANY of them appears; then all six are
+    # required, with exact syntax — half a freshness guarantee is none, and a
+    # legacy epoch-only pair is refused rather than downgraded.
+    fence_raw = {}
+
+    def usage_error(rc=lc.EX_USAGE, code="failed_usage", status="failed"):
+        """Finish a usage-level failure in the caller's mode."""
+        if machine:
+            return _emit_machine(status, code, rc=rc)
+        return rc
 
     try:
-        # Nonblocking: a wake never waits behind maintenance and never queues
-        # itself for a delayed start (spec §4.3).
-        fd = lc.acquire(timeout=0, owner_pid=os.getpid(), owner_comm="palworld-knock")
-    except lc.LifecycleError as e:
+        i = 0
+        while i < len(argv):
+            arg = argv[i]
+            if arg == "--json":
+                if json_seen:  # a repeated machine flag is forgery-shaped
+                    if not machine:
+                        sys.stderr.write(USAGE)
+                    return usage_error()
+                json_seen = True
+                i += 1
+                continue
+            if arg == "--reason":
+                if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                    if not machine:
+                        sys.stderr.write(
+                            "palworld-knock: --reason requires a value\n")
+                    return usage_error()
+                reason = argv[i + 1]
+                i += 2
+                continue
+            if arg in _FENCE_FLAGS:
+                if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                    if not machine:
+                        sys.stderr.write(
+                            "palworld-knock: %s requires a value\n" % arg)
+                    return usage_error(code="refused_fence", status="refused")
+                if arg in fence_raw:  # a repeated flag is forgery-shaped: refuse
+                    if not machine:
+                        sys.stderr.write(
+                            "palworld-knock: %s given twice\n" % arg)
+                    return usage_error(code="refused_fence", status="refused")
+                fence_raw[arg] = argv[i + 1]
+                i += 2
+                continue
+            if not machine:
+                sys.stderr.write(USAGE)
+            return usage_error()
+        if not reason or len(reason) > MAX_REASON_LEN or any(
+            ord(c) < 32 or ord(c) == 127 for c in reason
+        ):
+            if not machine:
+                sys.stderr.write(
+                    "palworld-knock: --reason must be printable and at most "
+                    "%d characters\n" % MAX_REASON_LEN
+                )
+            return usage_error()
+        fence = None
+        if fence_raw:
+            if set(fence_raw) == {"--fence-generation", "--fence-expires-at"}:
+                if not machine:
+                    sys.stderr.write(
+                        "palworld-knock: a legacy (v1) epoch-only fence is "
+                        "refused; the fenced interface requires the complete "
+                        "v2 tuple (resubmit through the API)\n")
+                return usage_error(code="refused_fence", status="refused")
+            missing = [f for f in _FENCE_FLAGS if f not in fence_raw]
+            if missing:
+                if not machine:
+                    sys.stderr.write(
+                        "palworld-knock: claiming a fence requires the "
+                        "complete v2 tuple; missing %s\n"
+                        % " ".join(missing))
+                return usage_error(code="refused_fence", status="refused")
+            if fence_raw["--fence-version"] != "2":
+                if not machine:
+                    sys.stderr.write(
+                        "palworld-knock: --fence-version must be exactly 2\n")
+                return usage_error(code="refused_fence", status="refused")
+            if not FENCE_GENERATION_RE.fullmatch(fence_raw["--fence-generation"]):
+                if not machine:
+                    sys.stderr.write(
+                        "palworld-knock: --fence-generation must be 32 "
+                        "lowercase hex characters\n")
+                return usage_error(code="refused_fence", status="refused")
+            if not FENCE_EPOCH_RE.fullmatch(fence_raw["--fence-expires-at"]):
+                if not machine:
+                    sys.stderr.write(
+                        "palworld-knock: --fence-expires-at must be a plain "
+                        "non-negative integer of epoch seconds\n")
+                return usage_error(code="refused_fence", status="refused")
+            if not wake.BOOT_ID_RE.fullmatch(fence_raw["--fence-boot-id"]):
+                if not machine:
+                    sys.stderr.write(
+                        "palworld-knock: --fence-boot-id must be a canonical "
+                        "lowercase boot UUID\n")
+                return usage_error(code="refused_fence", status="refused")
+            boottimes = {}
+            for flag in ("--fence-admitted-boottime-ns",
+                         "--fence-expires-boottime-ns"):
+                value = fence_raw[flag]
+                if not FENCE_NS_RE.fullmatch(value) or int(value) > wake.INT64_MAX:
+                    if not machine:
+                        sys.stderr.write(
+                            "palworld-knock: %s must be a plain non-negative "
+                            "integer of nanoseconds within signed 64-bit "
+                            "range\n" % flag)
+                    return usage_error(code="refused_fence", status="refused")
+                boottimes[flag] = int(value)
+            fence = {
+                "wake_fence_version": 2,
+                "wake_generation": fence_raw["--fence-generation"],
+                "wake_expires_at": int(fence_raw["--fence-expires-at"]),
+                "wake_boot_id": fence_raw["--fence-boot-id"],
+                "wake_admitted_boottime_ns": boottimes["--fence-admitted-boottime-ns"],
+                "wake_expires_boottime_ns": boottimes["--fence-expires-boottime-ns"],
+            }
+    except KeyboardInterrupt:
+        raise
+    except SystemExit:
+        raise
+    except Exception:
+        # A parse-phase fault has no side effects: failed, not unknown.
+        if machine:
+            return _emit_machine("failed", "failed_internal")
+        raise
+
+    def _transaction():
+        """The ownership transaction (identical for both modes).
+
+        Returns ("busy", error) | ("fence", bounded refusal text) |
+        ("result", start_if_down dict).
+        """
+        try:
+            # Nonblocking: a wake never waits behind maintenance and never
+            # queues itself for a delayed start (spec §4.3).
+            fd = lc.acquire(timeout=0, owner_pid=os.getpid(),
+                            owner_comm="palworld-knock")
+        except lc.LifecycleError as e:
+            return ("busy", e)
+        try:
+            # The fence re-check runs UNDER ownership and BEFORE
+            # start_if_down — the transaction that would change service
+            # state (and, for other transactions, the generation itself).
+            # The full v2 tuple goes through the shared pure validator
+            # against freshly read state, boot identity and clocks (BOOTTIME
+            # last, after the potentially slow reads above it). Refusals
+            # carry bounded text from the shared code map: no raw values,
+            # argv or exception text. A request admitted against a rotated
+            # generation, a past expiry on EITHER clock, or a previous boot
+            # is stale no matter how healthy the world looks right now, so
+            # it is refused without even reporting already-running.
+            if fence is not None:
+                try:
+                    state = lc.read_state()
+                except lc.LifecycleError:
+                    return ("fence",
+                            wake.refusal_text("fence_state_unavailable"))
+                try:
+                    boot_id = wake.read_boot_id()
+                    now_epoch = wake.read_epoch_seconds()
+                    now_boottime = wake.read_boottime_ns()
+                except wake.WakeFenceError as e:
+                    return ("fence", wake.refusal_text(e.code))
+                code = wake.validate_fence(
+                    fence, now_epoch=now_epoch, now_boottime_ns=now_boottime,
+                    current_boot_id=boot_id,
+                    current_generation=state["generation"],
+                    lifecycle_status=state["status"])
+                if code is not None:
+                    return ("fence", wake.refusal_text(code))
+            # start_if_down re-validates one final time immediately before
+            # its cooldown-write/start decision (spec 10.2: a slow
+            # supervisor read must not consume the deadline and still
+            # authorize the start).
+            return ("result", lc.start_if_down(fd, reason=reason, fence=fence))
+        finally:
+            try:
+                lc.release(fd, owner_pid=os.getpid(),
+                           owner_comm="palworld-knock")
+            except lc.LifecycleError as e:
+                sys.stderr.write("warning: lifecycle release failed: %s\n" % e)
+
+    if machine:
+        try:
+            with _QuietStdio():
+                kind, payload = _transaction()
+        except KeyboardInterrupt:
+            # Cancellation is neither a wake success nor a recoverable
+            # outcome: exit quietly nonzero (the finally above already ran;
+            # the kernel drops the flock on exit either way). No traceback,
+            # no result object — nothing was truthfully observable.
+            os._exit(1)
+        except SystemExit:
+            raise
+        except Exception:
+            # Uncertain mid-transaction fault: a start may already have
+            # occurred, so report unknown and never auto-retry.
+            return _emit_machine("unknown", "unknown_outcome")
+        if kind == "busy":
+            return _emit_machine("refused", "refused_busy", rc=lc.EX_BUSY)
+        if kind == "fence":
+            return _emit_machine("refused", "refused_fence")
+        status, code, retry = _machine_from_lifecycle(payload)
+        return _emit_machine(status, code, retry)
+
+    kind, payload = _transaction()
+    if kind == "busy":
         sys.stderr.write(
-            "palworld-knock: lifecycle is busy (%s); retry deliberately later\n" % e
+            "palworld-knock: lifecycle is busy (%s); retry deliberately later\n"
+            % payload
         )
         return lc.EX_BUSY
-
-    try:
-        # The fence re-check runs UNDER ownership and BEFORE start_if_down —
-        # the transaction that would change service state (and, for other
-        # transactions, the generation itself).  A request admitted against a
-        # rotated generation or a past expiry is stale no matter how healthy
-        # the world looks right now, so it is refused without even reporting
-        # already-running.  Lock/state disagreement reads unknown: refused.
-        if fence_gen is not None:
-            if int(time.time()) >= fence_exp:
-                sys.stderr.write(
-                    "palworld-knock: wake refused: the request expired before "
-                    "ownership was taken\n")
-                return lc.EX_DATAERR
-            try:
-                state = lc.read_state()
-            except lc.LifecycleError as e:
-                sys.stderr.write(
-                    "palworld-knock: wake refused: lifecycle state unreadable, "
-                    "refusing to wake blind (%s)\n" % e)
-                return lc.EX_DATAERR
-            if state["status"] != "idle":
-                sys.stderr.write(
-                    "palworld-knock: wake refused: lifecycle status is %s, not "
-                    "idle\n" % state["status"])
-                return lc.EX_DATAERR
-            if state["generation"] != fence_gen:
-                sys.stderr.write(
-                    "palworld-knock: wake refused: the lifecycle generation "
-                    "changed since this request was admitted (maintenance ran "
-                    "or the runtime restarted)\n")
-                return lc.EX_DATAERR
-        result = lc.start_if_down(fd, reason=reason)
-    finally:
-        try:
-            lc.release(fd, owner_pid=os.getpid(), owner_comm="palworld-knock")
-        except lc.LifecycleError as e:
-            sys.stderr.write("warning: lifecycle release failed: %s\n" % e)
+    if kind == "fence":
+        sys.stderr.write("palworld-knock: wake refused: %s\n" % payload)
+        return lc.EX_DATAERR
+    result = payload
 
     status = result["status"]
     message = result["message"]

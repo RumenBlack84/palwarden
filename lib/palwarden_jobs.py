@@ -195,6 +195,157 @@ def create_job(action: str, params: dict) -> dict:
     return _write(job)
 
 
+# --- S2: no-overwrite publication of an ASSIGNED job id ----------------------
+# The wake store (lib/palwarden_wake_store.py) reserves an immutable intent
+# plus a preassigned job id in SQLite BEFORE anything touches the queue, then
+# publishes that exact job exactly once. That ordering is only safe if the
+# publication primitive can never replace a file that already exists: between
+# the store's commit and its publication, the assigned id may already hold a
+# job (a reconciler linked it, or the crash-recovery path found one the worker
+# claimed). rename(2) — what _write uses for worker state updates — replaces;
+# link(2) refuses with EEXIST, and that kernel refusal is the whole mechanism.
+#
+# Supported filesystem semantics (POSIX / Linux, documented for S3):
+#   * link(2) on an existing destination fails EEXIST without following or
+#     replacing it — including when the destination is a planted symlink or
+#     FIFO; the caller then compares the existing entry's immutable intent
+#     (id/action/params) against its stored intent via read_job, which
+#     applies the hostile-directory owner/type/no-follow/size checks.
+#   * The temp file is created O_CREAT|O_EXCL|O_NOFOLLOW under an
+#     unpredictable name at 0600 (same defense as _write), fully written and
+#     fsynced BEFORE the link, so a reader either sees no final name or the
+#     complete serialization — never partial JSON.
+#   * The queue directory is fsynced after the link so the directory entry
+#     itself is durable. If the link succeeded but anything after it fails,
+#     the job IS visible and the error still propagates: the caller must
+#     treat that as UNKNOWN durability ambiguity — never republish, never
+#     delete an observed worker job.
+#   * The owned temp is unlinked on every exit path (after a successful link
+#     that only removes our extra link to the same inode).
+#
+# Return contract: "published" when this call created the final name,
+# "exists" when a final name was already there (nothing was written).
+# Raises ValueError for an invalid/incomplete/oversized record (nothing
+# written) and OSError for filesystem failures (temp cleaned up; after the
+# link, the final name stays and the error means UNKNOWN).
+
+PUBLISHED = "published"
+EXISTS = "exists"
+_PUBLISH_MAX_ACTION_LEN = 128
+
+
+def _validate_publishable(job: dict) -> bytes:
+    """Validate the complete bounded record and return its serialization.
+
+    Every field a job file must carry is checked here — the wake store hands
+    this dict straight to disk, so an incomplete intent must fail closed
+    before any file exists. Bounds mirror the read path: the serialization
+    must stay under MAX_JOB_BYTES or readers would refuse the job we just
+    committed to.
+    """
+    if not isinstance(job, dict):
+        raise ValueError("job must be a dict")
+    job_id = job.get("id")
+    if not isinstance(job_id, str):
+        raise ValueError("job id must be a string")
+    job_path(job_id)  # raises ValueError unless a bare 32-hex id
+    action = job.get("action")
+    if (not isinstance(action, str) or not action
+            or len(action) > _PUBLISH_MAX_ACTION_LEN):
+        raise ValueError("job action must be a short non-empty string")
+    if not isinstance(job.get("params"), dict):
+        raise ValueError("job params must be a dict")
+    if job.get("state") not in STATES:
+        raise ValueError(f"job state must be one of {STATES}")
+    for key in ("created_at", "seq"):
+        value = job.get(key)
+        if (isinstance(value, bool) or not isinstance(value, int)
+                or value < 0):
+            raise ValueError(f"job {key} must be a non-negative int")
+    for key in ("started_at", "finished_at", "exit_code"):
+        value = job.get(key)
+        if value is not None and (isinstance(value, bool)
+                                  or not isinstance(value, int)):
+            raise ValueError(f"job {key} must be null or a plain int")
+    output = job.get("output")
+    if not isinstance(output, str) or len(output) > OUTPUT_LIMIT + 200:
+        raise ValueError("job output must be a string within the cap")
+    try:
+        data = json.dumps(job, indent=2, sort_keys=True).encode("utf-8")
+    except (TypeError, ValueError):
+        raise ValueError("job is not JSON-serializable") from None
+    if len(data) > MAX_JOB_BYTES:
+        raise ValueError(f"job serialization is {len(data)} bytes, over the "
+                         f"{MAX_JOB_BYTES}-byte size limit")
+    return data
+
+
+def _carry_queue_owner(fd: int) -> None:
+    """Give a freshly published job file the queue directory's owner.
+
+    There is no existing final name to preserve an owner from here. If the
+    publisher runs as root, the new inode would otherwise be root-owned and
+    the unprivileged queue reader (the account that owns the directory)
+    would refuse it via _allowed_owner_uids — the exact failure
+    _preserve_owner exists to prevent on the update path. A non-root
+    publisher cannot change uid anyway, so this is a root-only best effort;
+    failure is warned once, never fatal (worst case: the web process cannot
+    read one job the daemon published).
+    """
+    if os.geteuid() != 0:
+        return
+    try:
+        st = os.lstat(JOBS_DIR)
+    except OSError:
+        return
+    try:
+        os.fchown(fd, st.st_uid, st.st_gid)
+    except OSError as exc:
+        key = "publish_new_job"
+        if key not in _CHOWN_WARNED:
+            _CHOWN_WARNED.add(key)
+            print(f"palwarden_jobs: cannot carry queue owner "
+                  f"{st.st_uid}:{st.st_gid} onto a published job: {exc}",
+                  file=sys.stderr)
+
+
+def publish_new_job(job: dict) -> str:
+    """Publish a complete job under its assigned id, never overwriting.
+
+    Returns "published" or "exists" (see the block comment above for the
+    full durability contract). This is the wake store's publication path;
+    ordinary enqueue keeps using create_job and worker updates keep using
+    update_job — their replacement semantics are deliberately unchanged.
+    """
+    data = _validate_publishable(job)
+    path = job_path(job["id"])
+    JOBS_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            _carry_queue_owner(fh.fileno())
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            return EXISTS
+        dir_fd = os.open(JOBS_DIR, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return PUBLISHED
+
+
 def _read_job_text(path: Path) -> str:
     """Read a job file, refusing anything that is not a plausible job file.
 

@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+#
+# OPTIONAL Discord /wake overlay. Including this file IS the opt-in:
+#
+#   docker compose -f docker/compose.yaml -f docker/compose.discord.yaml up -d --build
+#
+# Without it there is no wake daemon, no socket volume, no secret mount and
+# no admission state — the base stack behaves exactly as before. With it:
+#
+#   * the MAIN service enables the embedded wake daemon (external mode
+#     refuses to start with PALWARDEN_WAKE_ENABLED=true — the daemon serves
+#     only this container's local lifecycle), omits the UDP knock listener,
+#     and mounts the shared socket
+#     volume read-write and the wake credential read-only;
+#   * a separate `wake-bot` sidecar holds the Discord token and is the ONLY
+#     member of the `wake-egress` bridge — the main service is NOT attached
+#     to it, so the bot's egress path to the Discord gateway shares no
+#     network, PID or host namespace with the game/panel/REST, publishes no
+#     ports, and receives no main env_file. The bot talks to the daemon ONLY
+#     through the read-only Unix socket mount.
+#   * secrets are file-based volumes seeded by the operator (see
+#     docker/discord-bot.env.example for the exact ownership contract);
+#     nothing secret is baked into any image or passed through env.
+#
+# Values interpolate from the SAME .env the base stack reads (config names
+# only — never secret values).
+services:
+  palwarden:
+    environment:
+      PALWARDEN_WAKE_ENABLED: "true"
+      PALWARDEN_WAKE_SOCKET: /run/palwarden-wake/wake.sock
+      PALWARDEN_WAKE_STATE_DIR: /var/lib/palworld/wake
+      PALWARDEN_WAKE_CREDENTIAL_FILE: /run/secrets/palwarden_wake
+      PALWARDEN_WAKE_BOT_ID: ${PALWARDEN_WAKE_BOT_ID:-discord}
+      PALWARDEN_WAKE_GUILD_ID: ${PALWARDEN_WAKE_GUILD_ID:-}
+      PALWARDEN_WAKE_PLAYER_WINDOW_S: ${PALWARDEN_WAKE_PLAYER_WINDOW_S:-60}
+      PALWARDEN_WAKE_BOT_WINDOW_S: ${PALWARDEN_WAKE_BOT_WINDOW_S:-60}
+      PALWARDEN_WAKE_BOT_MAX_REQUESTS: ${PALWARDEN_WAKE_BOT_MAX_REQUESTS:-5}
+    volumes:
+      # The daemon binds here (RW); the bot sees the same socket read-only.
+      # A fresh named volume inherits steam:wake-connect 0750 from the image
+      # path — never a runtime recursive chown.
+      - palwarden-wake-socket:/run/palwarden-wake
+      # Main receives the WAKE secret only — never the Discord token, never
+      # the bot's copies.
+      - palwarden-wake-secret:/run/secrets:ro
+
+  wake-bot:
+    build:
+      context: ..
+      dockerfile: docker/discord-bot/Dockerfile
+      network: ${PALWARDEN_BUILD_NETWORK:-default}
+    image: palwarden-discord-bot:latest
+    restart: unless-stopped
+    # Fixed non-root identity (matches the image): uid/gid 10001, primary
+    # group wake-connect — the socket's group, and nothing more.
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Separate bot egress, NOT a destination filter. Main never joins this
+    # network, but host-published services may remain reachable through the
+    # host address/gateway. See docs/discord-bot-setup.md section 10 for the
+    # authenticated-reachability deployment choice and residual risk.
+    networks: [wake-egress]
+    # No `ports:` on purpose — the bot is outbound-only.
+    # No `env_file:` on purpose — main's .env must not leak into the bot;
+    # only the named configuration values below cross over.
+    environment:
+      PALWARDEN_WAKE_SOCKET: /run/palwarden-wake/wake.sock
+      PALWARDEN_WAKE_CREDENTIAL_FILE: /run/secrets/palwarden_wake
+      PALWARDEN_WAKE_BOT_ID: ${PALWARDEN_WAKE_BOT_ID:-discord}
+      PALWARDEN_WAKE_GUILD_ID: ${PALWARDEN_WAKE_GUILD_ID:-}
+      DISCORD_BOT_TOKEN_FILE: /run/secrets/discord_bot
+      DISCORD_ACCESS_MODE: ${DISCORD_ACCESS_MODE:-guild_members}
+      DISCORD_ALLOWED_ROLE_IDS: ${DISCORD_ALLOWED_ROLE_IDS:-}
+      DISCORD_SERVER_LABEL: ${DISCORD_SERVER_LABEL:-the server}
+    volumes:
+      - palwarden-wake-socket:/run/palwarden-wake:ro
+      # Bot receives the wake credential AND the Discord token (owner
+      # 10001 copies — see docker/discord-bot.env.example).
+      - palwarden-bot-secret:/run/secrets:ro
+
+networks:
+  wake-egress:
+    # Deliberately no `external`, no `driver_opts`, no links: a separate NAT
+    # bridge only the bot attaches to, not an outbound destination allowlist.
+
+volumes:
+  palwarden-wake-socket:
+  palwarden-wake-secret:
+  palwarden-bot-secret:

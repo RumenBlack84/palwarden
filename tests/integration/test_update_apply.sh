@@ -8,29 +8,33 @@
 # markers. Uses a dummy server that serves a minimal REST API on :8212 so the
 # flow's readiness probes behave like a real server.
 #
-# Requires docker.
+# Isolation (S5c): the image tag, container name and scratch all carry a fresh
+# random identity; the name is collision-checked before the run (a taken name
+# fails setup, it is never adopted or removed); cleanup touches only the IDs
+# recorded as created by this run; the committed fixture is copied into private
+# scratch, so nothing writes through a bind mount into the repository.
+#
+# Requires docker and an exported TMPDIR (private scratch; host /tmp is refused).
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$DIR/../.." && pwd)"
 source "$DIR/../lib/assert.sh"
+# shellcheck source=tests/lib/integration.sh
+source "$DIR/../lib/integration.sh"
 
-IMG="palwarden:test"
-C=pw-update-apply
-WORK="$(mktemp -d)"
-cleanup() {
-  docker rm -f "$C" >/dev/null 2>&1 || true
-  # The container writes as steam/root, so those files may not be removable by the
-  # user running the tests; delete them from a throwaway root container first.
-  if [ -d "$WORK/server" ]; then
-    docker run --rm --user root -v "$WORK":/w --entrypoint sh "$IMG" \
-      -c 'rm -rf /w/server' >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORK" 2>/dev/null || true
-}
-trap cleanup EXIT
+itest_scratch pw-itest-update >/dev/null \
+  || { echo "setup: export TMPDIR to a private scratch first (host /tmp is not used)" >&2; exit 1; }
+SCRATCH="$ITEST_SCRATCH"
+RUN="$(itest_id)"
+IMG="pw-itest-update-$RUN"
+C="pw-itest-update-$RUN-c"
+WORK="$SCRATCH/work"
+trap itest_cleanup EXIT
 
 # Pre-installed dummy server (copy so the test never mutates the committed fixture).
-cp -r "$REPO/tests/fixtures/fake-server-rest" "$WORK/server"
+mkdir -p "$WORK"
+itest_copy_fixture "$REPO/tests/fixtures/fake-server-rest" "$WORK/server" \
+  || { fail "could not copy the fixture into scratch"; assert_report; exit 1; }
 mkdir -p "$WORK/server/steamapps"
 printf '"AppState"\n{\n\t"buildid"\t\t"100"\n}\n' > "$WORK/server/steamapps/appmanifest_2394010.acf"
 cp "$REPO/tests/fixtures/fake-steamcmd" "$WORK/fake-steamcmd"; chmod +x "$WORK/fake-steamcmd"
@@ -42,14 +46,18 @@ chmod -R a+rwX "$WORK/server"
 echo "  building $IMG ..."
 # See test_docker.sh on PALWARDEN_DOCKER_BUILD_OPTS (word-split on purpose).
 read -ra BUILD_OPTS <<< "${PALWARDEN_DOCKER_BUILD_OPTS:-}"
-docker build "${BUILD_OPTS[@]}" -q -f "$REPO/docker/Dockerfile" -t "$IMG" "$REPO" >/dev/null 2>&1 || { fail "build failed"; assert_report; exit 1; }
+itest_reserve_image "$IMG" \
+  || { echo "setup: image tag already exists (refusing to retag it): $IMG" >&2; exit 1; }
+docker build "${BUILD_OPTS[@]}" -q -f "$REPO/docker/Dockerfile" -t "$IMG" "$REPO" >/dev/null 2>&1 \
+  || { fail "build failed"; assert_report; exit 1; }
+itest_track_image "$IMG"
 
-docker rm -f "$C" >/dev/null 2>&1 || true
-docker run -d --name "$C" \
+itest_run "$C" \
   -e PALWARDEN_MODE=embedded -e UPDATE_ON_START=false -e ADMIN_PASSWORD=not-a-real-admin-password \
   -v "$WORK/server":/opt/palworld/server \
   -v "$WORK/fake-steamcmd":/fake-steamcmd:ro \
-  "$IMG" >/dev/null
+  "$IMG" >/dev/null \
+  || { fail "could not start the fixture container (name collision or docker error)"; assert_report; exit 1; }
 
 # Wait for the (dummy) server + its REST API to come up.
 up=0
@@ -91,4 +99,5 @@ assert_eq "$rc" "0" "no-op update exits 0"
 assert_contains "$out" "no Palworld update available" "no-op reports current"
 assert_eq "$(runpid)" "$pid_now" "no-op does not restart the server"
 
+echo "  scratch kept: $SCRATCH"
 assert_report
