@@ -355,6 +355,12 @@ async function main() {
   check("the server minted the wake fence itself",
         /^[0-9a-f]{32}$/.test(j6.params.wake_generation || "") &&
         typeof j6.params.wake_expires_at === "number" &&
+        j6.params.wake_fence_version === 2 &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+          .test(j6.params.wake_boot_id || "") &&
+        Number.isInteger(j6.params.wake_admitted_boottime_ns) &&
+        Number.isInteger(j6.params.wake_expires_boottime_ns) &&
+        j6.params.wake_expires_boottime_ns - j6.params.wake_admitted_boottime_ns === 15000000000 &&
         j6.params.reason === "player at the gate");
   finishJob(j6, true, "wake complete");
   if (!await waitFor("status OK after the admitted wake",

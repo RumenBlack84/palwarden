@@ -20,7 +20,11 @@ local web control plane that run and babysit a Palworld server: graceful
 save/restart via the REST API, Steam update checks, FPS/player telemetry with
 Discord reports, a per-player stats board (presence-tracked playtime plus
 stats parsed from the save files), memory watchdog, config
-apply/snapshot/rollback, and public join-info publishing.
+apply/snapshot/rollback, and public join-info publishing. An optional
+Discord `/wake` sidecar additionally lets members of one configured guild ask
+— privately, from Discord — for a **stopped game service** to start; it is a
+separate opt-in container, off by default
+([`docs/discord-bot-setup.md`](docs/discord-bot-setup.md)).
 
 > **Status:** extracted from a live Ubuntu VM and reorganized into a clean,
 > installable repository. The long-term goal is to fold this together with the

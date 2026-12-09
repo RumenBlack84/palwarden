@@ -437,20 +437,54 @@ cli acquire >/dev/null 2>&1 \
     && pass "4b: lock released after command exited" \
     || fail "4b: lock still held after command exited"
 
+# Launch and signal only our own CLI child, checking that exec preserved its PID.
+signal_cli_owner() {
+    python3 - "$@" <<'PY'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+ready = Path(os.environ["WORK"]) / sys.argv[1]
+signum = signal.Signals[sys.argv[2]]
+command = (
+    "import os, signal, sys; from pathlib import Path; "
+    "signal.alarm(18); ready = Path(sys.argv[1]); "
+    "pending = ready.with_suffix('.pending'); pending.write_text(str(os.getpid())); "
+    "pending.replace(ready); signal.pause()"
+)
+cli = [sys.executable, "-m", "palwarden_lifecycle", "acquire"]
+holder = subprocess.Popen([*cli, "--", sys.executable, "-c", command, str(ready)])
+try:
+    deadline = time.monotonic() + 10
+    while not ready.exists():
+        if holder.poll() is not None or time.monotonic() >= deadline:
+            raise SystemExit("command never started under lock")
+        time.sleep(0.05)
+    if ready.read_text() != str(holder.pid):
+        raise SystemExit("CLI did not exec the command in its own process")
+    contender = subprocess.run([*cli, "--timeout", "0"], timeout=5)
+    if contender.returncode != 75:
+        raise SystemExit(f"competitor was not excluded (rc={contender.returncode})")
+    # Signal the exact child we launched, never a process found by name.
+    holder.send_signal(signum)
+    if holder.wait(timeout=5) != -signum:
+        raise SystemExit(f"re-exec command did not exit on {signum.name}")
+finally:
+    if holder.poll() is None:
+        holder.kill()
+        holder.wait(timeout=5)
+PY
+}
+
 # 4c. A signal to the re-exec command releases the lock (kernel close).
-(
-    cli acquire -- /bin/sh -c "
-        touch '$WORK/ready_4c'
-        while [ ! -e '$WORK/go_4c' ]; do sleep 0.05; done
-    " 2>/dev/null
-) &
-HOLDER_4C=$!
-wait_file "$WORK/ready_4c" 10 || fail "4c: command never started under lock"
-# The re-exec'd command replaced the CLI process: exactly one pid matches.
-n4c="$(pgrep -fc 'ready_4c' || true)"
-[ "$n4c" = "1" ] || fail "4c: expected exactly one matching pid, got '$n4c'"
-kill -TERM "$(pgrep -f 'ready_4c' | tr -d ' ')" 2>/dev/null
-wait "$HOLDER_4C" 2>/dev/null
+if signal_cli_owner ready_4c SIGTERM; then
+    pass "4c: owned re-exec command held the lock and exited on SIGTERM"
+else
+    fail "4c: owned re-exec command did not hold the lock or exit on SIGTERM"
+fi
 cli acquire >/dev/null 2>&1 \
     && pass "4c: lock released after re-exec command was signalled" \
     || fail "4c: lock held after signalled command"
@@ -1014,11 +1048,9 @@ lc_reset_idle \
     || fail "11c: forced write was refused"
 
 # 11d. An interrupted owner leaves `active` (fail closed), never idle.
-( cli acquire -- /bin/sh -c "touch '$WORK/ready_11d'; while :; do sleep 0.05; done" 2>/dev/null ) &
-H11D=$!
-wait_file "$WORK/ready_11d" 10 || fail "11d: command never started"
-pkill -9 -f 'ready_11d' 2>/dev/null
-wait "$H11D" 2>/dev/null
+signal_cli_owner ready_11d SIGKILL \
+    && pass "11d: owned re-exec command held the lock and exited on SIGKILL" \
+    || fail "11d: owned re-exec command did not hold the lock or exit on SIGKILL"
 assert_contains "$(cli state --json)" '"status": "active"' \
     "11d: SIGKILL of the owner leaves active (interrupted maintenance fences wake)"
 cli acquire --timeout 2 >/dev/null 2>&1 \
@@ -1076,42 +1108,55 @@ else
 fi
 
 # 11g. F1 acceptance: a generation rotated by a direct transaction invalidates
-#      an already-admitted wake inside its 15-second lifetime.
+#      an already-admitted wake inside its 15-second lifetime. The stored
+#      fence is a COMPLETE, valid v2 tuple minted against the real clocks
+#      (spec 10.2) that stays valid across the rotation — so the refusal below
+#      proves generation invalidation, not an incidental malformed or legacy
+#      rejection. The legacy epoch-only tuple is refused too, and named legacy.
 lc_reset_idle
 fence_gen="$(python3 -c 'import palwarden_lifecycle as lc; print(lc.read_state()["generation"])')"
-out="$(env PYTHONPATH="$LIB" OLDGEN="$fence_gen" PALWARDEN_JOBS_DIR="$WORK/fence-jobs" PALWARDEN_PARSER_BIN="$REPO/bin/palworld-config-parser" \
+out="$(env PYTHONPATH="$LIB" OLDGEN="$fence_gen" FENCE_FILE="$WORK/fence-11g.json" PALWARDEN_JOBS_DIR="$WORK/fence-jobs" PALWARDEN_PARSER_BIN="$REPO/bin/palworld-config-parser" \
     python3 - "$REPO/sbin/palwarden-jobd" <<'PY' 2>&1
-import importlib.machinery, importlib.util, os, sys, time
+import importlib.machinery, importlib.util, json, os, sys
 loader = importlib.machinery.SourceFileLoader("jobd_fence", sys.argv[1])
 spec = importlib.util.spec_from_loader(loader.name, loader)
 mod = importlib.util.module_from_spec(spec)
 sys.modules[loader.name] = mod
 loader.exec_module(mod)
-fence = {"wake_generation": os.environ["OLDGEN"],
-         "wake_expires_at": int(time.time() * 1000) + 15000}
+import palwarden_wake as wake
+fence = wake.mint_fence(os.environ["OLDGEN"])
+json.dump(fence, open(os.environ["FENCE_FILE"], "w"))
 print("ADMITTED" if mod._wake_fence_refusal(fence) is None else "REFUSED")
 PY
 )"
-assert_contains "$out" "ADMITTED" "11g: the wake is admitted against the current generation"
+assert_contains "$out" "ADMITTED" "11g: the stored v2 wake is admitted against the current generation"
 # A direct transaction runs (bridge + owner completion) ...
 cli acquire -- /bin/true >/dev/null 2>&1
 cli complete 0 >/dev/null 2>&1
-# ... and the SAME already-admitted wake must now be refused, inside its life.
-out="$(env PYTHONPATH="$LIB" OLDGEN="$fence_gen" PALWARDEN_JOBS_DIR="$WORK/fence-jobs" PALWARDEN_PARSER_BIN="$REPO/bin/palworld-config-parser" \
+# ... and the SAME already-admitted v2 fence must now be refused, inside its
+# life, for the GENERATION — and a legacy epoch-only tuple refused as legacy.
+out="$(env PYTHONPATH="$LIB" FENCE_FILE="$WORK/fence-11g.json" PALWARDEN_JOBS_DIR="$WORK/fence-jobs" PALWARDEN_PARSER_BIN="$REPO/bin/palworld-config-parser" \
     python3 - "$REPO/sbin/palwarden-jobd" <<'PY' 2>&1
-import importlib.machinery, importlib.util, os, sys, time
+import importlib.machinery, importlib.util, json, os, sys, time
 loader = importlib.machinery.SourceFileLoader("jobd_fence2", sys.argv[1])
 spec = importlib.util.spec_from_loader(loader.name, loader)
 mod = importlib.util.module_from_spec(spec)
 sys.modules[loader.name] = mod
 loader.exec_module(mod)
-fence = {"wake_generation": os.environ["OLDGEN"],
-         "wake_expires_at": int(time.time() * 1000) + 15000}
-print("REFUSED" if mod._wake_fence_refusal(fence) is not None else "STILL-ADMITTED")
+fence = json.load(open(os.environ["FENCE_FILE"]))
+r = mod._wake_fence_refusal(fence)
+print("REFUSED-GENERATION" if r and "generation" in r
+      else ("WRONG:" + (r or "STILL-ADMITTED")))
+legacy = {"wake_generation": fence["wake_generation"],
+          "wake_expires_at": int(time.time()) + 60}
+r2 = mod._wake_fence_refusal(legacy)
+print("REFUSED-LEGACY" if r2 and "legacy" in r2 else "WRONG2")
 PY
 )"
-assert_contains "$out" "REFUSED" \
-    "11g: a wake admitted against the old generation is refused after a direct transaction"
+assert_contains "$out" "REFUSED-GENERATION" \
+    "11g: a stored v2 wake is refused on generation rotation after a direct transaction"
+assert_contains "$out" "REFUSED-LEGACY" \
+    "11g: a legacy epoch-only tuple is refused and named as legacy"
 
 # ==============================================================================
 # 12. Sol 6.1 review round (R1/R4/R5b/R6): abandoned-active escalation,

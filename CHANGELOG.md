@@ -10,6 +10,29 @@ workflow refuses to build a tag whose section is missing. GitHub's
 auto-generated per-release notes (PR list) are produced separately by the
 release pipeline; this file is the curated, in-repo history.
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-09
+
+### Added
+- Optional Discord `/wake` sidecar (player-initiated server wake). Including
+  `docker/compose.discord.yaml` opts in: a separate non-root `wake-bot`
+  container (hash-pinned discord.py 2.7.1, outbound-only, bot-private bridge)
+  plus an embedded `wake-api` daemon serving ONLY a scoped wake/status
+  protocol over a dedicated Unix socket. Members of one configured guild run a
+  private `/wake` slash command; admission reuses the idle/generation/queue
+  checks and the fixed `server_wake` job path, with idempotent receipts,
+  per-player/per-bot quotas, v2 execution fences, and a root-only offline
+  receipt retirement for operators. The Discord token never reaches the main
+  container; secrets are owner-pinned 0600 files. Embedded mode only; off by
+  default; no bare-metal units. See `docs/discord-bot-setup.md`,
+  `docker/discord-bot.env.example`, and runbook §17.
+
+### Changed
+- UDP knock is off by default. Discord wake prevents the UDP listener from
+  starting even when UDP knock was previously enabled, without rewriting the
+  saved preference or changing the game port.
+
 ## [0.2.1] - 2026-11-03
 
 ### Fixed

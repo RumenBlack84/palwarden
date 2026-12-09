@@ -67,6 +67,7 @@ import palwarden_archive as archive  # noqa: E402
 # resolves for GET /api/palwarden-config is the exact file the worker saves.
 import palwarden_lifecycle as lc  # noqa: E402
 import palwarden_ops as ops  # noqa: E402
+import palwarden_wake as wake  # noqa: E402
 
 WEBUI_ENV = Path(os.environ.get("PALWARDEN_WEBUI_ENV", "/etc/palworld/webui.env"))
 
@@ -492,16 +493,19 @@ def find_blocking_job(actions: frozenset[str]) -> dict | None:
 
 
 def wake_admission(jobd) -> tuple[dict | None, str | None]:
-    """Admission-time half of the wake fence (spec §4.4, plan Task 8).
+    """Admission-time half of the wake fence (spec §4.4, spec 10.2).
 
     A wake is admitted only against a *confirmed idle* lifecycle and only with
     no disruptive job queued or running ahead of it (jobd is serial, so a wake
     behind an update would otherwise execute as a delayed wake after it). The
-    generation and the 15-second expiry it binds to are minted HERE, from the
-    state file, never from the request: this is a freshness fence, not an
-    authorization credential. Missing state reads `unknown` and a corrupt file
-    raises — both refuse admission (fail closed); the execution-time re-checks
-    in jobd and under wake's own ownership cover the window after admission.
+    complete v2 fence tuple — generation, epoch expiry, boot id and the
+    BOOTTIME admission/expiry pair — is minted HERE by the shared helper,
+    from the state file and the live clocks, never from the request: this is
+    a freshness fence, not an authorization credential. Missing state reads
+    `unknown` and a corrupt file raises — both refuse admission (fail
+    closed), and an unavailable clock or boot identity refuses the same way;
+    the execution-time re-checks in jobd, the locked CLI and start_if_down
+    cover the window after admission.
     """
     try:
         state = lc.read_state()
@@ -518,8 +522,11 @@ def wake_admission(jobd) -> tuple[dict | None, str | None]:
         return None, (f"a disruptive job is queued or running: "
                       f"{blocker['action']} {blocker['id']} "
                       f"({blocker.get('state')}); wake not admitted")
-    return ({"wake_generation": generation,
-             "wake_expires_at": int(time.time()) + jobd.WAKE_EXPIRY_SECONDS}), None
+    try:
+        return wake.mint_fence(generation), None
+    except wake.WakeFenceError as exc:
+        # Bounded text from the shared code map: no raw values or causes.
+        return None, f"wake not admitted: {wake.refusal_text(exc.code)}"
 
 
 def check_jobs_dir() -> str | None:

@@ -330,7 +330,7 @@ behavior separately; the bash-only invariant does not prove it.
 |---|---|---|
 | IDLE_TIMEOUT | 0 | integer minutes, 0..10080; zero disables idle stop |
 | IDLE_CHECK_INTERVAL | 60 | integer seconds, 1..3600 |
-| KNOCK_ENABLED | true | explicit boolean |
+| KNOCK_ENABLED | false | explicit boolean; listener unavailable with Discord wake enabled |
 | KNOCK_COOLDOWN | 600 | integer seconds, 1..86400 |
 | KNOCK_TOKEN | empty | UTF-8, <=512 bytes, no control characters |
 

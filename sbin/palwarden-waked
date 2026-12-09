@@ -1,0 +1,1169 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+"""palwarden-waked — the player-wake Unix daemon and offline retire tool.
+
+Two disjoint jobs live in this file, and the split is the security boundary:
+
+1. ``serve`` (default): a deliberately tiny HTTP-shaped server bound ONLY to a
+   dedicated Unix-domain socket (spec §5, plan C3). It is disabled by default
+   (``PALWARDEN_WAKE_ENABLED=false`` creates no listener and touches no
+   admission state). When enabled it fails closed on any missing or invalid
+   credential/guild/bot/rate configuration. It never binds TCP, never serves
+   static files, never proxies the game REST API, and shares nothing with the
+   admin panel's dispatcher, Basic auth or CSRF machinery.
+
+   * ``POST /api/wake`` — exactly ``{interaction_id, guild_id, user_id}`` as
+     decimal strings, one ``Authorization: Bearer <token>`` header. The
+     freshness epoch is derived from the Discord snowflake itself, never from
+     a caller timestamp. Admission goes through the durable wake store
+     (idempotency, quotas, exactly-once publication) after the same idle +
+     generation + disruptive-queue checks the panel applies.
+   * ``GET /api/wake/<receipt>`` — the same bearer; receipts are scoped to
+     this bot, and foreign/unknown/non-wake ids are one indistinguishable 404.
+     Reconciliation happens only AFTER the scope check.
+
+   Responses are exactly ``{ok, request_id, status, code, retry_after_seconds?}``
+   from a fixed table — never job ids, paths, boot metadata, raw output,
+   exception text or the credential. On accepted/replay/known-receipt
+   responses ``request_id`` IS the opaque 32-hex wake receipt the client
+   polls back (stable across accepted/replay/GET); refusal and transport
+   errors carry a fresh unrelated correlation id and never disclose one.
+   Logs carry fixed event codes only.
+
+2. ``retire --receipt ID --confirm`` — the root-only OFFLINE recovery for an
+   ``unknown`` intent whose job is gone (spec 10.3). It is NOT a socket,
+   panel or job action. Order is lifecycle -> receipt and nothing else:
+   root check -> nonblocking lifecycle ownership (held through the commit) ->
+   confirmed idle -> confirmed stopped/wanted-down service -> deliberate
+   privilege drop -> the store's atomic immutable+expiry recheck under the
+   receipt mutex, which frees ONLY the outstanding slot and records
+   ``unknown``/``operator_reconciled``. It never publishes or deletes a job,
+   starts or stops the game, clears maintenance or resets quota/history.
+
+Configuration (plan C3, exact names/defaults):
+
+  PALWARDEN_WAKE_ENABLED=false
+  PALWARDEN_WAKE_SOCKET=/run/palwarden-wake/wake.sock
+  PALWARDEN_WAKE_STATE_DIR=/var/lib/palworld/wake
+  PALWARDEN_WAKE_CREDENTIAL_FILE=/run/secrets/palwarden_wake
+  PALWARDEN_WAKE_BOT_ID=discord
+  PALWARDEN_WAKE_GUILD_ID            (required when enabled)
+  PALWARDEN_WAKE_PLAYER_WINDOW_S=60  (1..3600)
+  PALWARDEN_WAKE_BOT_WINDOW_S=60     (1..3600)
+  PALWARDEN_WAKE_BOT_MAX_REQUESTS=5  (1..100)
+
+The credential is a FILE containing exactly 64 hex characters (32 random
+bytes); it never travels through env, argv, URLs or bodies. The retire path
+never reads it at all.
+"""
+
+import errno
+import fcntl
+import grp
+import hmac
+import http
+import importlib.machinery
+import importlib.util
+import json
+import os
+import pwd
+import re
+import secrets
+import socket
+import stat
+import sys
+import threading
+import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (os.path.join(_HERE, os.pardir, "lib"), _HERE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import palwarden_jobs as jobs          # noqa: E402
+import palwarden_lifecycle as lc       # noqa: E402
+import palwarden_wake as wake          # noqa: E402
+import palwarden_wake_store as store_mod  # noqa: E402
+
+# --- transport bounds (spec §5 / plan C3) ------------------------------------
+MAX_BODY_BYTES = 1024
+MAX_HEADER_BYTES = 8192
+REQUEST_DEADLINE_S = 5.0
+MAX_ACTIVE_HANDLERS = 8
+# RC1/SOL-RECHECK-01: absolute bounds for socket teardown and response
+# sending. A peer that keeps dribbling bytes faster than the per-recv idle
+# timeout must not extend teardown past CLOSE_DEADLINE_S or past
+# CLOSE_DRAIN_BYTES; response sends are bounded by SEND_TIMEOUT_S instead
+# of relying on a stale read timeout as the only implicit bound.
+CLOSE_DEADLINE_S = 1.0
+CLOSE_DRAIN_BYTES = 65536
+SEND_TIMEOUT_S = 0.5
+SOCKET_DIR_MODE = 0o750
+SOCKET_MODE = 0o660
+LIFETIME_LOCK_NAME = "daemon.lock"
+CREDENTIAL_MAX_BYTES = 4096
+DISCORD_EPOCH_MS = 1_420_070_400_000
+JOBS_LIST_LIMIT = 200  # same window the panel shows (webui JOBS_LIST_LIMIT)
+
+# Fixed configuration codes: build_config/read_credential refuse with exactly
+# one of these; nothing unbounded (paths, values) rides in the exception.
+CONFIG_CODES = frozenset({
+    "config_invalid",            # any missing/invalid enabled value
+    "credential_unusable",       # file missing/not regular/leaky/wrong shape
+    "socket_dir_unusable",       # pinned directory failed validation
+    "socket_path_unusable",      # stale-socket rules refused the bind
+    "already_running",           # another daemon holds the lifetime lock
+})
+
+_HEX64_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_DECIMAL_ID_RE = re.compile(r"\A[0-9]{1,25}\Z")
+_RECEIPT_RE = re.compile(r"\A/api/wake/([0-9a-f]{32})\Z")
+_TOKEN_RE = re.compile(r"\A[ -~]+\Z")  # printable ASCII header token
+
+
+class DaemonError(Exception):
+    """Startup/refusal carrying exactly one ``CONFIG_CODES`` token."""
+
+    def __init__(self, code):
+        if code not in CONFIG_CODES:
+            raise ValueError(f"unknown wake-daemon code: {code!r}")
+        self.code = code
+        super().__init__(code)
+
+
+# ---------------------------------------------------------------------------
+# Configuration (fail closed; disabled by default)
+# ---------------------------------------------------------------------------
+
+def _plain_int(value, low, high):
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and low <= value <= high)
+
+
+def read_credential(path):
+    """Read the bearer credential: regular, no-follow, bounded, private, hex.
+
+    Ownership must be root or the reading user; group/other access is
+    refused (a credential the whole world can read is not a secret). The
+    content is exactly 64 lowercase hex characters (one optional trailing
+    newline is tolerated for operator convenience). Every failure raises
+    ``DaemonError('credential_unusable')`` with no path or content detail.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        raise DaemonError("credential_unusable") from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DaemonError("credential_unusable")
+        if st.st_uid not in (0, os.geteuid()):
+            raise DaemonError("credential_unusable")
+        if st.st_mode & 0o077:
+            raise DaemonError("credential_unusable")
+        if st.st_size > CREDENTIAL_MAX_BYTES:
+            raise DaemonError("credential_unusable")
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > CREDENTIAL_MAX_BYTES:
+                raise DaemonError("credential_unusable")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    raw = b"".join(chunks)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise DaemonError("credential_unusable") from None
+    if not _HEX64_RE.match(text):
+        raise DaemonError("credential_unusable")
+    return text
+
+
+def build_config(env=None):
+    """Resolve the C3 environment into a config dict, or refuse.
+
+    Disabled (the default) is always valid and creates nothing. Enabled
+    requires every value: absolute socket/state paths, a usable credential
+    FILE, a decimal guild id, a bounded bot label and in-range rate windows.
+    There is no rate-limit-disable sentinel and no credential in env/argv.
+    """
+    env = os.environ if env is None else env
+
+    def flag(name, default="false"):
+        raw = env.get(name, default).strip().lower()
+        if raw in ("1", "true", "yes", "on"):
+            return True
+        if raw in ("0", "false", "no", "off", ""):
+            return False
+        raise DaemonError("config_invalid")
+
+    enabled = flag("PALWARDEN_WAKE_ENABLED")
+    if not enabled:
+        return {"enabled": False}
+
+    def bounded_int(name, default, low, high):
+        raw = env.get(name, default)
+        try:
+            value = int(str(raw), 10)
+        except (TypeError, ValueError):
+            raise DaemonError("config_invalid") from None
+        if not _plain_int(value, low, high):
+            raise DaemonError("config_invalid")
+        return value
+
+    socket_path = env.get("PALWARDEN_WAKE_SOCKET",
+                          "/run/palwarden-wake/wake.sock")
+    state_dir = env.get("PALWARDEN_WAKE_STATE_DIR",
+                        "/var/lib/palworld/wake")
+    cred_path = env.get("PALWARDEN_WAKE_CREDENTIAL_FILE",
+                        "/run/secrets/palwarden_wake")
+    bot_label = env.get("PALWARDEN_WAKE_BOT_ID", "discord")
+    guild_id = env.get("PALWARDEN_WAKE_GUILD_ID", "")
+    if not (isinstance(socket_path, str) and os.path.isabs(socket_path)
+            and isinstance(state_dir, str) and os.path.isabs(state_dir)
+            and isinstance(cred_path, str) and os.path.isabs(cred_path)):
+        raise DaemonError("config_invalid")
+    # No traversal aliases: the socket must be a direct child of the pinned
+    # directory, so the validated directory IS the unlink domain.
+    if (".." in socket_path.split("/") or ".." in state_dir.split("/")
+            or ".." in cred_path.split("/")):
+        raise DaemonError("config_invalid")
+    if not os.path.basename(socket_path.rstrip("/")):
+        raise DaemonError("config_invalid")
+    if (not isinstance(bot_label, str)
+            or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", bot_label)):
+        raise DaemonError("config_invalid")
+    if not isinstance(guild_id, str) or not _DECIMAL_ID_RE.match(guild_id):
+        raise DaemonError("config_invalid")
+    player_window = bounded_int("PALWARDEN_WAKE_PLAYER_WINDOW_S", "60", 1, 3600)
+    aggregate_window = bounded_int("PALWARDEN_WAKE_BOT_WINDOW_S", "60", 1, 3600)
+    aggregate_count = bounded_int("PALWARDEN_WAKE_BOT_MAX_REQUESTS", "5", 1, 100)
+    return {
+        "enabled": True,
+        "socket_path": socket_path,
+        "state_dir": state_dir,
+        "credential": read_credential(cred_path),
+        "bot_label": bot_label,
+        "guild_id": guild_id,
+        "player_window": player_window,
+        "aggregate_window": aggregate_window,
+        "aggregate_count": aggregate_count,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The strict request parser (pure bytes in, request-or-refusal out)
+# ---------------------------------------------------------------------------
+
+def _no_dup_pairs(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate_json_key")
+        obj[key] = value
+    return obj
+
+
+def parse_http_request(data):
+    """Parse one strictly-bounded request. Returns ``(request, None)`` or
+    ``(None, refusal_code)``.
+
+    Refusal codes are fixed tokens: ``http_unframed``, ``http_malformed``,
+    ``headers_too_large``, ``body_too_large``, ``framing_ambiguous``,
+    ``method_unsupported``, ``route_unsupported``, ``auth_missing``,
+    ``auth_ambiguous``, ``auth_malformed``, ``body_invalid``. Nothing about
+    the offending bytes (values, paths, tokens) is ever included anywhere.
+    """
+    if not isinstance(data, bytes):
+        return None, "http_malformed"
+    sep = data.find(b"\r\n\r\n")
+    if sep < 0:
+        return None, "http_unframed"
+    head = data[:sep]
+    if len(head) + 4 > MAX_HEADER_BYTES:
+        return None, "headers_too_large"
+    body = data[sep + 4:]
+    lines = head.split(b"\r\n")
+    request_line = lines[0].split(b" ")
+    if len(request_line) != 3 or request_line[2] not in (b"HTTP/1.0",
+                                                         b"HTTP/1.1"):
+        return None, "http_malformed"
+    method, path, _version = request_line
+    try:
+        method_s = method.decode("ascii")
+        path_s = path.decode("ascii")
+    except UnicodeDecodeError:
+        return None, "http_malformed"
+    if not _TOKEN_RE.match(path_s) or " " in path_s:
+        return None, "http_malformed"
+
+    auth_values = []
+    content_lengths = []
+    for line in lines[1:]:
+        if line == b"":
+            continue  # tolerate a blank continuation; framing is still bounded
+        name, _, value = line.partition(b":")
+        if _ == b"" or not name:
+            return None, "http_malformed"
+        name_s = name.decode("latin-1").strip().lower()
+        try:
+            value_s = value.decode("ascii").strip()
+        except UnicodeDecodeError:
+            return None, "http_malformed"
+        if name_s == "authorization":
+            auth_values.append(value_s)
+        elif name_s == "content-length":
+            content_lengths.append(value_s)
+        elif name_s == "transfer-encoding":
+            return None, "framing_ambiguous"
+        # every other header is inert: cookies, CORS, X-* never authenticate
+
+    if len(content_lengths) > 1:
+        return None, "framing_ambiguous"
+    if len(auth_values) > 1:
+        return None, "auth_ambiguous"
+
+    if method_s not in ("GET", "POST"):
+        return None, "method_unsupported"
+    if method_s == "POST":
+        if path_s != "/api/wake":
+            return None, "route_unsupported"
+        if not content_lengths:
+            return None, "body_invalid"
+        raw_cl = content_lengths[0]
+        if not raw_cl.isdigit() or len(raw_cl) > 7:
+            return None, "framing_ambiguous"
+        declared = int(raw_cl, 10)
+        if declared > MAX_BODY_BYTES:
+            return None, "body_too_large"
+        if len(body) != declared:
+            return None, "http_malformed"
+    else:
+        if content_lengths:
+            return None, "framing_ambiguous"
+        if body:
+            return None, "http_malformed"
+        if not _RECEIPT_RE.match(path_s):
+            return None, "route_unsupported"
+
+    if not auth_values:
+        return None, "auth_missing"
+    auth = auth_values[0]
+    if not auth.startswith("Bearer ") or len(auth) <= len("Bearer "):
+        return None, "auth_malformed"
+    rest = auth[len("Bearer "):]
+    if " " in rest or not _TOKEN_RE.match(rest):
+        return None, "auth_malformed"
+
+    request = {"method": method_s, "path": path_s, "auth": rest}
+    if method_s == "GET":
+        request["receipt"] = _RECEIPT_RE.match(path_s).group(1)
+        return request, None
+
+    try:
+        obj = json.loads(body.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+    except (UnicodeDecodeError, ValueError):
+        return None, "body_invalid"
+    if not isinstance(obj, dict) or set(obj) != {"interaction_id", "guild_id",
+                                                 "user_id"}:
+        return None, "body_invalid"
+    for key in ("interaction_id", "guild_id", "user_id"):
+        value = obj[key]
+        if not isinstance(value, str) or not _DECIMAL_ID_RE.match(value):
+            return None, "body_invalid"
+    request["interaction_id"] = obj["interaction_id"]
+    request["guild_id"] = obj["guild_id"]
+    request["user_id"] = obj["user_id"]
+    return request, None
+
+
+def snowflake_epoch(interaction_id):
+    """The creation second encoded in a Discord snowflake, or None.
+
+    Freshness comes from the ID itself (spec §6): never a caller timestamp,
+    the daemon clock or a fence. Out-of-range results are None so the store's
+    plain-int epoch rule fails closed.
+    """
+    if not isinstance(interaction_id, str) or not interaction_id.isdigit():
+        return None
+    ms = (int(interaction_id, 10) >> 22) + DISCORD_EPOCH_MS
+    seconds = ms // 1000
+    if not _plain_int(seconds, 0, 4_294_967_295):
+        return None
+    return seconds
+
+
+# ---------------------------------------------------------------------------
+# Response mapping (fixed table; the HTTP wrapper is its OWN spec)
+# ---------------------------------------------------------------------------
+
+_INFLIGHT_STATUSES = frozenset({"accepted", "processing", "starting"})
+
+# store/admission decision code -> (http status, response code)
+_DECISION_HTTP = {
+    "conflict_identity": (409, "conflict_identity"),
+    "stale_interaction": (409, "stale_interaction"),
+    "future_interaction": (409, "future_interaction"),
+    "refused_fence": (409, "refused_fence"),
+    "refused_busy": (409, "refused_busy"),
+    "refused_disruptive": (409, "refused_disruptive"),
+    "state_unavailable": (409, "state_unavailable"),
+    "quota_player": (429, "quota_player"),
+    "quota_aggregate": (429, "quota_aggregate"),
+    "boot_quarantine": (503, "boot_quarantine"),
+    "clock_rollback": (503, "clock_rollback"),
+    "store_lock_timeout": (503, "unavailable"),
+    "store_unavailable": (503, "unavailable"),
+    "store_corrupt": (503, "unavailable"),
+    "store_schema_unsupported": (503, "unavailable"),
+    "store_io_error": (503, "unavailable"),
+    "store_capacity": (503, "unavailable"),
+    "store_publish_uncertain": (503, "unavailable"),
+    "store_config_invalid": (503, "unavailable"),
+}
+
+# parser refusal code -> http status (401 for auth shapes, 400 otherwise)
+_TRANSPORT_HTTP = {
+    "auth_missing": 401,
+    "auth_ambiguous": 401,
+    "auth_malformed": 401,
+}
+
+
+def _response(status, code, ok, retry_after_seconds=None):
+    obj = {"ok": ok, "request_id": secrets.token_hex(8),
+           "status": "refused", "code": code}
+    if retry_after_seconds is not None:
+        obj["retry_after_seconds"] = int(retry_after_seconds)
+    return status, obj
+
+
+def _result_response(result, receipt):
+    """Wrap a public result dict (``{version,status,code,retry?}``) in the
+    daemon's OWN response shape — the private version field is dropped, not
+    expanded into the wrapper. ``request_id`` IS the opaque 32-hex receipt
+    (S3-01): the client learns the receipt ONLY from these responses and
+    polls it back verbatim; it is stable across accepted/replay/GET."""
+    status = result["status"]
+    obj = {"ok": True, "request_id": receipt,
+           "status": status, "code": result["code"]}
+    retry = result.get("retry_after_seconds")
+    if retry is not None:
+        obj["retry_after_seconds"] = int(retry)
+    return (200 if status not in _INFLIGHT_STATUSES else 202), obj
+
+
+def handle_request(config, store, request, refusal, *, admission):
+    """One request -> ``(http_status, response_dict)``. Pure with respect to
+    the transport; side effects happen only through ``store``/``admission``
+    AFTER authentication and guild scoping. Never raises for request-shaped
+    problems; unexpected faults are the caller's (fixed 503)."""
+    if refusal is not None:
+        return _response(_TRANSPORT_HTTP.get(refusal, 400),
+                         "unauthorized" if refusal in _TRANSPORT_HTTP
+                         else "malformed_request", False)
+
+    # Constant-time bearer compare; a wrong token is indistinguishable from
+    # a missing one at the response level (401, fixed code).
+    if not hmac.compare_digest(request["auth"], config["credential"]):
+        return _response(401, "unauthorized", False)
+
+    if request["method"] == "GET":
+        receipt = request["receipt"]
+        # Scope BEFORE any side-effectful reconciliation: a foreign or
+        # non-wake id is the same generic 404 and is never reconciled.
+        try:
+            owner = store.receipt_bot(receipt)
+        except store_mod.WakeStoreError:
+            return _response(503, "unavailable", False)
+        if owner != config["bot_label"]:
+            return _response(404, "unknown_receipt", False)
+        try:
+            if store.reconcile(receipt) is None:
+                return _response(404, "unknown_receipt", False)
+            status = store.status_of(receipt)
+        except store_mod.WakeStoreError:
+            return _response(503, "unavailable", False)
+        if status is None:
+            return _response(404, "unknown_receipt", False)
+        return _result_response(dict(status["result"]), receipt)
+
+    # POST: configured-guild scope before anything durable (403, fixed code).
+    if request["guild_id"] != config["guild_id"]:
+        return _response(403, "forbidden_guild", False)
+
+    epoch = snowflake_epoch(request["interaction_id"])
+    if epoch is None:
+        return _response(400, "malformed_request", False)
+
+    try:
+        decision = admission(request["interaction_id"], request["guild_id"],
+                             request["user_id"], epoch)
+    except store_mod.WakeStoreError:
+        return _response(503, "unavailable", False)
+
+    outcome = decision["outcome"]
+    code = decision["code"]
+    retry = decision.get("retry_after_seconds")
+    if outcome == "accepted":
+        # Fresh reserve AND coalesce both carry the bot's opaque receipt;
+        # the response is the client's ONLY channel to learn it (S3-01).
+        obj = {"ok": True, "request_id": decision["receipt"],
+               "status": "accepted", "code": "receipt_accepted"}
+        return 202, obj
+    if outcome == "replay":
+        # An existing receipt is never turned into another wake; the stored
+        # status answers, terminal receipts return 200. The identical replay
+        # discloses the SAME receipt (lost-response recovery, spec §6).
+        return _result_response(dict(decision["status"]["result"]),
+                                decision["receipt"])
+    http_status, code_out = _DECISION_HTTP.get(
+        code, (503, "unavailable") if outcome == "unavailable"
+        else (409, "refused_busy"))
+    return _response(http_status, code_out, False,
+                     retry if http_status in (429, 503) else None)
+
+
+# ---------------------------------------------------------------------------
+# Admission composition (lifecycle + queue view + durable store)
+# ---------------------------------------------------------------------------
+
+_JOBD = None
+
+
+def _jobd_module():
+    """Load jobd read-only for its disruptive-action table (no dispatcher)."""
+    global _JOBD
+    if _JOBD is None:
+        path = os.path.join(_HERE, "palwarden-jobd")
+        loader = importlib.machinery.SourceFileLoader("palwarden_jobd_for_waked",
+                                                      path)
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = module
+        loader.exec_module(module)
+        _JOBD = module
+    return _JOBD
+
+
+def default_disruptive_actions():
+    return frozenset(name for name, spec in _jobd_module().ACTIONS.items()
+                     if spec["disruptive"])
+
+
+def make_admission(store, bot_label, *, disruptive=None,
+                   read_state=None, list_jobs=None):
+    """The daemon's admission gate: the panel's checks (confirmed idle,
+    known generation, no queued/running disruptive job) then the durable
+    store. Reads only — lifecycle OWNERSHIP is never acquired here, and the
+    execution fences downstream stay authoritative for races."""
+    read_state = read_state or lc.read_state
+    list_jobs = list_jobs or jobs.list_jobs
+    if disruptive is None:
+        disruptive_provider = default_disruptive_actions
+    elif callable(disruptive):
+        disruptive_provider = disruptive
+    else:
+        disruptive_provider = lambda: frozenset(disruptive)
+
+    def admission(interaction_id, guild_id, user_id, interaction_epoch):
+        # SOL-FINAL-01: the panel's checks are the store's LAZY
+        # NEW-admission gate. They run under the receipt mutex AFTER the
+        # durable exact replay/conflict resolution and BEFORE freshness,
+        # clock guards, quotas, coalescing, reserve and publication, so a
+        # lost-response replay resolves even after lifecycle/queue state
+        # changed, while a genuinely NEW identity still faces every check.
+        # Reads only — lifecycle OWNERSHIP is never acquired here, and the
+        # execution fences downstream stay authoritative for races. The
+        # callback converts its own ordinary operational faults into the
+        # existing sanitized refusals (never raw exception text) and never
+        # swallows control-flow exceptions.
+        def new_admission_gate():
+            try:
+                state = read_state()
+            except lc.LifecycleError:
+                return {"outcome": "refused", "code": "state_unavailable",
+                        "receipt": None, "retry_after_seconds": None}
+            if state["status"] != "idle":
+                return {"outcome": "refused", "code": "refused_busy",
+                        "receipt": None, "retry_after_seconds": None}
+            generation = state["generation"]
+            if not isinstance(generation, str) or not generation:
+                return {"outcome": "refused", "code": "state_unavailable",
+                        "receipt": None, "retry_after_seconds": None}
+            actions = disruptive_provider()
+            for job in list_jobs(limit=JOBS_LIST_LIMIT):
+                if (job.get("state") in ("queued", "running")
+                        and job.get("action") in actions):
+                    return {"outcome": "refused",
+                            "code": "refused_disruptive",
+                            "receipt": None, "retry_after_seconds": None}
+            return {"generation": generation, "lifecycle_status": "idle"}
+        # None placeholders are legal ONLY alongside the gate, whose
+        # validated context supplies the real generation/lifecycle_status.
+        return store.admit(
+            bot_label=bot_label, interaction_id=interaction_id,
+            guild_id=guild_id, user_id=user_id,
+            interaction_epoch=interaction_epoch, generation=None,
+            lifecycle_status=None, new_admission_gate=new_admission_gate)
+
+    return admission
+
+
+# ---------------------------------------------------------------------------
+# The Unix-socket daemon
+# ---------------------------------------------------------------------------
+
+
+class WakeDaemon:
+    """Singleton Unix listener: lifetime flock BEFORE any socket inspection,
+    pinned-directory validation, restrictive bind umask, explicit group/mode
+    verification, bounded handlers and an absolute per-request deadline."""
+
+    def __init__(self, config, store, *, socket_dir_uid=None,
+                 socket_dir_gid=None, socket_gid=None, admission=None,
+                 max_handlers=MAX_ACTIVE_HANDLERS,
+                 deadline_s=REQUEST_DEADLINE_S, log_fn=None):
+        self.config = config
+        self.store = store
+        self.socket_path = config["socket_path"]
+        self.socket_dir = os.path.dirname(self.socket_path)
+        # Production defaults: the service account owns the pinned directory
+        # (steam in the container, palworld on bare metal); the socket carries
+        # the wake-connect group (proposed GID 10001) at 0660. Tests inject
+        # fixture identities; the checks themselves stay intact.
+        self.socket_dir_uid = (socket_dir_uid if socket_dir_uid is not None
+                               else _service_uid())
+        self.socket_dir_gid = (socket_dir_gid if socket_dir_gid is not None
+                               else _service_gid())
+        self.socket_gid = (socket_gid if socket_gid is not None
+                           else _wake_connect_gid())
+        self.admission = admission or make_admission(store,
+                                                     config["bot_label"])
+        self.deadline_s = deadline_s
+        self._slots = threading.Semaphore(max_handlers)
+        self._log = log_fn or _stderr_event_log
+        self._lock_fd = None
+        self._listener = None
+        self._stopping = False
+
+    # --- bind ---------------------------------------------------------------
+
+    def _validate_dir(self):
+        try:
+            st = os.lstat(self.socket_dir)
+        except OSError:
+            raise DaemonError("socket_dir_unusable") from None
+        if not stat.S_ISDIR(st.st_mode):
+            raise DaemonError("socket_dir_unusable")
+        if st.st_uid not in (0, self.socket_dir_uid):
+            raise DaemonError("socket_dir_unusable")
+        if st.st_gid != self.socket_dir_gid:
+            raise DaemonError("socket_dir_unusable")
+        if stat.S_IMODE(st.st_mode) != SOCKET_DIR_MODE:
+            raise DaemonError("socket_dir_unusable")
+
+    def _acquire_lifetime_lock(self):
+        """flock BEFORE touching the socket name: a second daemon can never
+        inspect, unlink or replace a live listener."""
+        lock_path = os.path.join(self.socket_dir, LIFETIME_LOCK_NAME)
+        try:
+            fd = os.open(lock_path,
+                         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600)
+        except OSError:
+            raise DaemonError("socket_dir_unusable") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise DaemonError("socket_dir_unusable")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            os.close(fd)
+            if getattr(exc, "errno", None) in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise DaemonError("already_running") from None
+            raise DaemonError("socket_dir_unusable") from None
+        self._lock_fd = fd  # held for the process lifetime
+
+    def _prepare_socket_path(self):
+        """Unlink ONLY the configured, owned AF_UNIX socket path under the
+        validated pinned directory. Symlinks, regular files, foreign owners
+        and anything else refuse the bind and survive untouched."""
+        try:
+            st = os.lstat(self.socket_path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise DaemonError("socket_path_unusable") from None
+        if not stat.S_ISSOCK(st.st_mode):
+            raise DaemonError("socket_path_unusable")
+        if st.st_uid not in (0, os.geteuid()):
+            raise DaemonError("socket_path_unusable")
+        try:
+            os.unlink(self.socket_path)
+        except OSError:
+            raise DaemonError("socket_path_unusable") from None
+
+    def bind(self):
+        self._validate_dir()
+        try:
+            self._acquire_lifetime_lock()
+            self._prepare_socket_path()
+            old_umask = os.umask(0o077)  # restrictive bind umask
+            try:
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    listener.bind(self.socket_path)
+                except BaseException:
+                    listener.close()
+                    raise
+                self._listener = listener
+            finally:
+                os.umask(old_umask)
+            if self.socket_gid is not None:
+                try:
+                    os.chown(self.socket_path, -1, self.socket_gid)
+                except OSError:
+                    raise DaemonError("socket_path_unusable") from None
+            os.chmod(self.socket_path, SOCKET_MODE)
+            st = os.lstat(self.socket_path)
+            if (not stat.S_ISSOCK(st.st_mode)
+                    or stat.S_IMODE(st.st_mode) != SOCKET_MODE
+                    or st.st_uid != os.geteuid()
+                    or (self.socket_gid is not None
+                        and st.st_gid != self.socket_gid)):
+                raise DaemonError("socket_path_unusable")
+            self._listener.listen(64)
+        except DaemonError:
+            self._release_bind()
+            raise
+        except OSError:
+            self._release_bind()
+            raise DaemonError("socket_path_unusable") from None
+
+    def _release_bind(self):
+        if self._listener is not None:
+            with _suppress():
+                self._listener.close()
+            self._listener = None
+        if self._lock_fd is not None:
+            with _suppress():
+                os.close(self._lock_fd)
+            self._lock_fd = None
+
+    # --- accept loop ----------------------------------------------------------
+
+    def serve_forever(self):
+        while not self._stopping:
+            try:
+                conn, _addr = self._listener.accept()
+            except OSError:
+                break
+            if not self._slots.acquire(blocking=False):
+                with _suppress():
+                    _send_response(conn, *_response(503, "unavailable", False))
+                _close_quietly(conn)
+                self._log("handler_overflow")
+                continue
+            thread = threading.Thread(target=self._handled_connection,
+                                      args=(conn,), daemon=True)
+            thread.start()
+
+    def _handled_connection(self, conn):
+        try:
+            self.handle_connection(conn)
+        except socket.timeout:
+            # Absolute request budget expired: no response, no wake.
+            self._log("request_timeout")
+        except Exception:
+            # Fixed event code only: exception text, paths and bodies never
+            # reach the log, the peer or any durable state.
+            self._log("handler_error")
+        finally:
+            # The slot stays held through the bounded teardown so drain
+            # work can never escape the handler cap, and it is released
+            # exactly once even if the close itself fails.
+            try:
+                _close_quietly(conn)
+            finally:
+                self._slots.release()
+
+    def handle_connection(self, conn):
+        """One request per connection, absolute deadline, then close: no
+        pipelining dispatch, no keep-alive, no request smuggling surface."""
+        deadline = time.monotonic() + self.deadline_s
+        conn.settimeout(max(0.01, deadline - time.monotonic()))
+        head = b""
+        while b"\r\n\r\n" not in head:
+            if len(head) > MAX_HEADER_BYTES:
+                self._log("headers_overflow")
+                return
+            chunk = _recv_until(conn, deadline)
+            if not chunk:
+                self._log("client_disconnect")
+                return
+            head += chunk
+        split = head.find(b"\r\n\r\n") + 4
+        header_part, carry = head[:split], head[split:]
+        cl = _declared_length(header_part)
+        if cl is None or cl > MAX_BODY_BYTES:
+            self._log("framing_refused")
+            return
+        body = carry
+        while len(body) < cl:
+            chunk = _recv_until(conn, deadline)
+            if not chunk:
+                self._log("client_disconnect")
+                return
+            body += chunk
+        if len(body) > cl:  # peer pipelined a second request: drop it
+            self._log("framing_refused")
+            return
+        request, refusal = parse_http_request(header_part + body)
+        try:
+            status, obj = handle_request(self.config, self.store, request,
+                                         refusal, admission=self.admission)
+        except socket.timeout:
+            # The absolute budget expired mid-handling: fail closed with no
+            # response; nothing was published by an unfinished admission.
+            self._log("request_timeout")
+            return
+        except Exception:
+            self._log("handler_error")
+            status, obj = _response(503, "unavailable", False)
+        _send_response(conn, status, obj)
+        if refusal is not None:
+            self._log("request_refused")
+        else:
+            self._log("request_served")
+
+    def stop(self):
+        self._stopping = True
+        self._release_bind()
+
+    def close(self):
+        self.stop()
+
+
+class _suppress:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return True
+
+
+def _close_quietly(conn):
+    """FIN, bounded best-effort drain, close.
+
+    The drain is bounded by an absolute monotonic deadline
+    (CLOSE_DEADLINE_S) AND a byte budget (CLOSE_DRAIN_BYTES): a peer that
+    keeps sending faster than the per-recv idle timeout can no longer
+    extend the teardown. Ordinary graceful peers still see a clean EOF
+    once their request ends; under adversarial unread bytes past the
+    bound the close may send an RST and a queued response is best-effort,
+    not guaranteed. close() always executes, even when
+    shutdown/settimeout/recv raise.
+    """
+    deadline = time.monotonic() + CLOSE_DEADLINE_S
+    drained = 0
+    try:
+        with _suppress():
+            conn.shutdown(socket.SHUT_WR)
+        try:
+            while drained < CLOSE_DRAIN_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                conn.settimeout(min(0.2, remaining))
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError:
+            pass
+    finally:
+        with _suppress():
+            conn.close()
+
+
+def _recv_until(conn, deadline):
+    """One recv whose socket timeout is the ABSOLUTE remaining budget: a
+    slow client dribbling bytes can never extend its own deadline."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise socket.timeout()
+    conn.settimeout(remaining)
+    return conn.recv(4096)
+
+
+def _declared_length(header_part):
+    """The single valid Content-Length of a POST header block, 0 when
+    absent, or None when ambiguous/invalid (the parser re-checks; this is
+    the read-loop guard)."""
+    value = None
+    for line in header_part.split(b"\r\n")[1:]:
+        name, sep, raw = line.partition(b":")
+        if not sep:
+            continue
+        if name.strip().lower() == b"content-length":
+            if value is not None:
+                return None
+            value = raw.strip()
+    if value is None:
+        return 0
+    if not value.isdigit() or len(value) > 7:
+        return None
+    return int(value, 10)
+
+
+def _send_response(conn, status, obj):
+    body = json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+    reason = http.HTTPStatus(status).phrase
+    lines = [f"HTTP/1.1 {status} {reason}",
+             "Content-Type: application/json",
+             f"Content-Length: {len(body)}",
+             "Connection: close",
+             "Cache-Control: no-store"]
+    retry = obj.get("retry_after_seconds")
+    if retry is not None and status in (429, 503):
+        lines.append(f"Retry-After: {int(retry)}")
+    raw = ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+    try:
+        # RC-PLAN04: bound the send explicitly. A peer that never reads
+        # must not pin the accept thread (overflow path) or outlive the
+        # handler slot (normal path); the stale read timeout is not the
+        # send bound.
+        conn.settimeout(SEND_TIMEOUT_S)
+        conn.sendall(raw)
+    except OSError:
+        pass
+
+
+def _stderr_event_log(event_code):
+    # Fixed event codes only — never raw path/header/body/token/exception.
+    sys.stderr.write(f"wake event={event_code}\n")
+
+
+def _service_uid():
+    name = os.environ.get("PALWORLD_USER", "palworld")
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+
+def _service_gid():
+    name = os.environ.get("PALWORLD_GROUP", os.environ.get("PALWORLD_USER",
+                                                           "palworld"))
+    try:
+        return grp.getgrnam(name).gr_gid
+    except KeyError:
+        return None
+
+
+def _wake_connect_gid():
+    """The wake-connect group (proposed GID 10001); None only when the
+    deployment has no such group, in which case bind verification skips the
+    group check rather than inventing one."""
+    raw = os.environ.get("PALWARDEN_WAKE_SOCKET_GROUP", "wake-connect")
+    try:
+        return grp.getgrnam(raw).gr_gid
+    except KeyError:
+        if raw.isdigit() and _plain_int(int(raw, 10), 1, 2**32 - 1):
+            return int(raw, 10)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Offline retirement (root-only; lifecycle -> receipt, never the reverse)
+# ---------------------------------------------------------------------------
+
+def drop_privileges(user=None, group=None):
+    """Deliberate service-account drop for the DB/journal writes, AFTER every
+    root-only check. Inherited descriptors (the lifecycle lock) survive."""
+    user = user or os.environ.get("PALWORLD_USER", "palworld")
+    group = group or os.environ.get("PALWORLD_GROUP", user)
+    try:
+        pw = pwd.getpwnam(user)
+        gr = grp.getgrnam(group)
+    except KeyError:
+        raise DaemonError("config_invalid") from None
+    os.setgid(gr.gr_gid)
+    os.setuid(pw.pw_uid)
+
+
+def retire_core(store, receipt, *, is_root, acquire, release, read_state,
+                service_state, clocks, drop_privileges_fn=None):
+    """The guarded retire sequence, with identity/lifecycle seams injected
+    (unit tier) or wired to the real ones (CLI). Returns ``(rc, code)``.
+
+    Lock order is lifecycle -> receipt and nothing else: the lifecycle
+    descriptor is held across the recheck and the DB commit, and the store's
+    receipt mutex is taken only inside ``retire_unknown``, which performs no
+    subprocess or lifecycle work.
+    """
+    if not is_root:
+        return 73, "not_root"
+    if not isinstance(receipt, str) or not re.fullmatch(r"[0-9a-f]{32}",
+                                                        receipt):
+        return 64, "usage"
+    try:
+        fd = acquire()
+    except Exception:
+        return 75, "lifecycle_busy"
+    try:
+        try:
+            state = read_state()
+        except Exception:
+            return 73, "state_unavailable"
+        if state.get("status") != "idle":
+            return 73, "lifecycle_not_idle"
+        try:
+            svc = service_state()
+        except Exception:
+            return 73, "service_not_stopped"
+        if svc != "stopped":
+            return 73, "service_not_stopped"
+        if drop_privileges_fn is not None:
+            drop_privileges_fn()
+        try:
+            row = store.intent_snapshot(receipt)
+        except store_mod.WakeStoreError:
+            return 75, "store_unavailable"
+        if row is None:
+            return 73, "unknown_receipt"
+        if row["phase"] != "unknown":
+            return 73, "not_unknown_intent"
+        try:
+            now_epoch, now_boottime, boot_id = clocks()
+        except Exception:
+            return 73, "clocks_unavailable"
+        if now_boottime is None or boot_id is None:
+            return 73, "clocks_unavailable"
+        fence = json.loads(row["fence_json"])
+        boot_changed = row["created_boot_id"] != boot_id
+        expired = (now_boottime >= fence["wake_expires_boottime_ns"]
+                   or now_epoch >= fence["wake_expires_at"])
+        if not (boot_changed or expired):
+            return 73, "window_not_elapsed"
+        try:
+            result = store.retire_unknown(
+                receipt, expected_job_id=row["job_id"],
+                expected_fence=fence)
+        except store_mod.WakeStoreError as exc:
+            return 75, ("store_lock_timeout"
+                        if exc.code == "store_lock_timeout" else "unavailable")
+        except ValueError:
+            return 73, "retire_refused"
+        if result is None:
+            return 73, "unknown_receipt"
+        return 0, "retired"
+    finally:
+        try:
+            release(fd)
+        except Exception:
+            pass
+
+
+def cmd_retire(argv):
+    """``palwarden-waked retire --receipt ID --confirm`` — the real CLI."""
+    receipt = None
+    confirm = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--receipt":
+            if i + 1 >= len(argv) or argv[i + 1].startswith("--"):
+                sys.stderr.write("retire: usage error\n")
+                return 64
+            receipt = argv[i + 1]
+            i += 2
+        elif arg == "--confirm":
+            confirm = True
+            i += 1
+        else:
+            sys.stderr.write("retire: usage error\n")
+            return 64
+    if receipt is None or not confirm:
+        sys.stderr.write("retire: requires --receipt ID and --confirm\n")
+        return 64
+    # The root check happens BEFORE any state read, lock or store open.
+    if os.geteuid() != 0:
+        sys.stderr.write("retire refused: not_root (run as root; this is an "
+                         "offline operator recovery, never a service)\n")
+        return 73
+    state_dir = os.environ.get("PALWARDEN_WAKE_STATE_DIR",
+                               "/var/lib/palworld/wake")
+    store = store_mod.WakeStore(state_dir)
+
+    def clocks():
+        return (wake.read_epoch_seconds(), wake.read_boottime_ns(),
+                wake.read_boot_id())
+
+    rc, code = retire_core(
+        store, receipt,
+        is_root=True,
+        acquire=lambda: lc.acquire(timeout=0),
+        release=lc.release,
+        read_state=lc.read_state,
+        service_state=lc.service_state,
+        clocks=clocks,
+        drop_privileges_fn=drop_privileges)
+    if rc == 0:
+        sys.stderr.write("retire: receipt slot retired as "
+                         "unknown/operator_reconciled; no job, service, "
+                         "maintenance or quota state was touched\n")
+    else:
+        sys.stderr.write(f"retire refused: {code}\n")
+    return rc
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "retire":
+        return cmd_retire(argv[1:])
+    try:
+        config = build_config()
+    except DaemonError as exc:
+        sys.stderr.write(f"wake daemon refused to start: {exc.code}\n")
+        return 65
+    if not config["enabled"]:
+        sys.stderr.write("wake daemon disabled "
+                         "(PALWARDEN_WAKE_ENABLED=false); no listener\n")
+        return 0
+    store = store_mod.WakeStore(config["state_dir"],
+                                player_window_seconds=config["player_window"],
+                                aggregate_window_seconds=config["aggregate_window"],
+                                aggregate_count=config["aggregate_count"])
+    daemon = WakeDaemon(config, store)
+    try:
+        daemon.bind()
+    except DaemonError as exc:
+        sys.stderr.write(f"wake daemon refused to bind: {exc.code}\n")
+        return 65
+    sys.stderr.write("wake daemon listening (unix socket only)\n")
+    try:
+        daemon.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        daemon.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

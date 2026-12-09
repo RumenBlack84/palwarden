@@ -1,0 +1,38 @@
+#!/command/with-contenv bash
+# shellcheck shell=bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+#
+# Wake API (Discord player-initiated wake, spec C3): the narrow Unix-socket
+# daemon serving ONLY POST /api/wake and GET /api/wake/<receipt>.
+#
+# The entrypoint enables this service ONLY when PALWARDEN_WAKE_ENABLED is
+# true in embedded mode (runtime marker selection — nothing is baked on);
+# the disabled branch below is defense in depth, not the normal path.
+#
+# Runs as STEAM with the wake-connect SUPPLEMENTARY group, NOT as root: the
+# daemon only admits requests and publishes jobs — every privileged effect
+# (starting the game's s6 service) happens later in jobd. Steam's
+# membership of wake-connect (baked in the image) is what lets the daemon
+# chgrp the socket it owns to wake-connect at 0660; s6-setuidgid would CLEAR
+# supplementary groups, so setpriv --init-groups is used deliberately
+# instead.
+#
+# PALWORLD_GROUP is scoped to wake-connect for THIS service only. The daemon
+# validates its pinned socket directory as <PALWORLD_USER>:<PALWORLD_GROUP>
+# 0750 and the spec pins that directory to steam:wake-connect 0750; the
+# variable is read nowhere else on the daemon's serve path (the root-only
+# `palwarden-waked retire` CLI is a separate invocation that keeps the
+# image-wide steam value, and the imported lifecycle/jobs modules never read
+# it). Other services are unaffected because the export lives in this run
+# script's process only.
+case "${PALWARDEN_WAKE_ENABLED:-false}" in
+  1|true|yes|on) ;;
+  *)
+    echo "[wake-api] PALWARDEN_WAKE_ENABLED is not enabled; idling without a listener." >&2
+    exec sleep infinity
+    ;;
+esac
+export PALWORLD_GROUP=wake-connect
+exec setpriv --reuid steam --regid steam --init-groups \
+  env HOME=/home/steam /usr/local/sbin/palwarden-waked

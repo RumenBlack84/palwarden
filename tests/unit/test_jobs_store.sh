@@ -457,4 +457,308 @@ assert j.read_job(job["id"])["params"]["settings"]["KNOCK_TOKEN"] == {"nested": 
 print("ok")')"
 assert_eq "$out" "ok" "public_job replaces non-string token values without touching the file"
 
+# =========================================================================
+# S2: publish_new_job — no-overwrite publication of an ASSIGNED job id.
+# The wake store reserves an immutable intent + preassigned job id in
+# SQLite, then publishes that exact job exactly once. The primitive must
+# never replace an existing final name (a worker may already own it),
+# readers must never observe partial JSON, and every failure path must
+# clean up its own temp without touching the final name.
+# =========================================================================
+
+# Helper: a complete, bounded job dict with an assigned id (what the wake
+# store hands the primitive after its SQLite commit).
+PUB_JOB='
+import json, os, time
+import palwarden_jobs as j
+def mk(job_id=None, action="server_wake", params=None, state="queued"):
+    return {
+        "id": job_id or j.new_job_id(),
+        "action": action,
+        "params": {"reason": "player wake"} if params is None else params,
+        "state": state,
+        "created_at": int(time.time()),
+        "seq": time.time_ns(),
+        "started_at": None,
+        "finished_at": None,
+        "exit_code": None,
+        "output": "",
+    }
+'
+
+# --- one real durable roundtrip: publish -> file on disk -> read_job ------
+reset
+out="$(py "$PUB_JOB"'
+job = mk()
+rc = j.publish_new_job(job)
+assert rc == "published", rc
+path = j.job_path(job["id"])
+assert path.is_file(), "final name missing"
+mode = path.stat().st_mode & 0o777
+assert mode == 0o600, oct(mode)
+got = j.read_job(job["id"])
+assert got == json.loads(path.read_text()), "read_job disagrees with file"
+assert got["state"] == "queued" and got["action"] == "server_wake"
+# no temp debris anywhere in the queue
+stray = [p.name for p in j.JOBS_DIR.iterdir() if p.name != job["id"] + ".json"]
+assert stray == [], stray
+print("ok")')"
+assert_eq "$out" "ok" "publish_new_job durably publishes the assigned job once"
+
+# --- rejection path fails early and writes nothing -------------------------
+reset
+out="$(py "$PUB_JOB"'
+bad = mk(job_id="z" * 32)
+try:
+    j.publish_new_job(bad); print("ACCEPTED")
+except ValueError:
+    print("rejected")
+missing = mk(); missing.pop("seq")
+try:
+    j.publish_new_job(missing); print("ACCEPTED")
+except ValueError:
+    print("rejected-seq")
+print("listed %d" % len(j.list_jobs()))')"
+assert_eq "$out" "rejected
+rejected-seq
+listed 0" "publish_new_job validates the complete record before writing"
+
+# --- an existing final name is NEVER replaced or reset ---------------------
+# The assigned id may already hold a job the worker claimed and updated
+# (running, output, seq). A second publish must report "exists" and leave
+# state/output/seq exactly as the worker left them.
+reset
+out="$(py "$PUB_JOB"'
+job = mk()
+assert j.publish_new_job(job) == "published"
+claimed = j.claim_next()
+assert claimed["id"] == job["id"] and claimed["state"] == "running"
+j.append_output(job["id"], "worker progress\n")
+before = j.read_job(job["id"])
+rc = j.publish_new_job(job)
+assert rc == "exists", rc
+after = j.read_job(job["id"])
+assert after == before, (after, before)
+assert after["state"] == "running" and after["output"] == "worker progress\n"
+print("ok")')"
+assert_eq "$out" "ok" "a second publish reports exists and never resets a claimed job"
+
+# --- worker completion during publisher retry is preserved ------------------
+# publish, worker claims + finishes the job, publisher retries the same
+# intent -> still "exists", terminal record intact (never reopened to queued).
+reset
+out="$(py "$PUB_JOB"'
+import time
+job = mk()
+assert j.publish_new_job(job) == "published"
+j.update_job(job["id"], state="succeeded", exit_code=0,
+             finished_at=int(time.time()))
+assert j.publish_new_job(job) == "exists"
+got = j.read_job(job["id"])
+assert got["state"] == "succeeded" and got["exit_code"] == 0, got
+print("ok")')"
+assert_eq "$out" "ok" "a terminal job under the assigned id is never reopened"
+
+# --- readers never observe partial JSON (real thread, real publish) --------
+# A reader thread polls read_job while a publisher writes a large (legal,
+# far above one read chunk) job. read_job maps a partial file to None
+# (invalid JSON), so the observable property is: the first non-None read is
+# the COMPLETE job — no read ever parses a shorter-than-final document.
+reset
+out="$(py "$PUB_JOB"'
+import threading
+job = mk(params={"reason": "x" * 200000})
+seen = []
+stop = threading.Event()
+def reader():
+    while not stop.is_set():
+        got = j.read_job(job["id"])
+        if got is not None:
+            seen.append(got)
+            return
+t = threading.Thread(target=reader, daemon=True)
+t.start()
+try:
+    rc = j.publish_new_job(job)
+finally:
+    stop.set(); t.join(5)
+if not seen:  # poller lost the race with completion; final read still counts
+    seen.append(j.read_job(job["id"]))
+assert rc == "published"
+assert len(seen) == 1, seen
+assert seen[0]["params"]["reason"] == "x" * 200000, "partial JSON parsed"
+print("ok")')"
+assert_eq "$out" "ok" "a concurrent reader never parses partial publication JSON"
+
+# --- link() is the atomic step: before it the final name is absent ---------
+# Pin the mechanism: at the moment os.link is called, tmp holds the FULL
+# serialization and the final name does not exist; the kernel's EEXIST is
+# what makes publication no-overwrite (rename would replace).
+reset
+out="$(py "$PUB_JOB"'
+import os, json
+job = mk()
+observed = []
+real_link = os.link
+def spy(src, dst, *a, **k):
+    final_absent = not os.path.exists(dst)
+    tmp_text = open(src).read()
+    complete = json.loads(tmp_text)["id"] == job["id"]
+    observed.append((final_absent, complete))
+    return real_link(src, dst, *a, **k)
+os.link = spy
+assert j.publish_new_job(job) == "published"
+assert observed == [(True, True)], observed
+print("ok")')"
+assert_eq "$out" "ok" "publication links a fully-written temp to an absent final name"
+
+# --- fsync failure before link: temp cleaned, nothing published ------------
+reset
+out="$(py "$PUB_JOB"'
+import os
+job = mk()
+real_fsync = os.fsync
+def boom(fd):
+    raise OSError(5, "injected fsync failure")
+os.fsync = boom
+try:
+    j.publish_new_job(job)
+    print("NO-RAISE")
+except OSError:
+    pass
+os.fsync = real_fsync
+try:
+    j.job_path(job["id"]).stat().st_mode
+    print("PUBLISHED")
+except FileNotFoundError:
+    print("absent")
+stray = [p.name for p in j.JOBS_DIR.iterdir()] if j.JOBS_DIR.exists() else []
+assert stray == [], stray
+print("cleaned")')"
+assert_eq "$out" "absent
+cleaned" "an fsync failure before link publishes nothing and leaves no temp"
+
+# --- link failure (not EEXIST): temp cleaned, nothing published ------------
+reset
+out="$(py "$PUB_JOB"'
+import os
+job = mk()
+real_link = os.link
+def boom(src, dst, *a, **k):
+    raise OSError(28, "injected link failure")
+os.link = boom
+try:
+    j.publish_new_job(job)
+    print("NO-RAISE")
+except OSError:
+    print("raised")
+os.link = real_link
+stray = [p.name for p in j.JOBS_DIR.iterdir()] if j.JOBS_DIR.exists() else []
+print("cleaned" if stray == [] else "STRAY %r" % stray)')"
+assert_eq "$out" "raised
+cleaned" "a link failure publishes nothing and removes the owned temp"
+
+# --- directory fsync failure AFTER link: job stays, error surfaces ---------
+# The link already made the job visible; the durability ambiguity must
+# surface as an error (caller treats UNKNOWN) while the published job and
+# its temp cleanup stay correct. The final name must NOT be removed.
+reset
+out="$(py "$PUB_JOB"'
+import os
+job = mk()
+real_fsync = os.fsync
+state = {"n": 0}
+def second_fsync_fails(fd):
+    state["n"] += 1
+    if state["n"] == 2:  # 1st = temp file, 2nd = queue directory
+        raise OSError(5, "injected dir fsync failure")
+    return real_fsync(fd)
+os.fsync = second_fsync_fails
+try:
+    j.publish_new_job(job)
+    print("NO-RAISE")
+except OSError:
+    print("raised")
+os.fsync = real_fsync
+got = j.read_job(job["id"])
+print("visible" if got and got["id"] == job["id"] else "LOST")
+stray = [p.name for p in j.JOBS_DIR.iterdir()]
+print("cleaned" if stray == [job["id"] + ".json"] else "STRAY %r" % stray)')"
+assert_eq "$out" "raised
+visible
+cleaned" "a post-link dir fsync failure raises but keeps the published job"
+
+# --- hostile final names: symlink/FIFO at the final name -> exists ---------
+# The queue directory is hostile (web-user-owned). A planted symlink or
+# FIFO at the assigned final name must be reported as "exists" (the caller
+# then compares intent via read_job, which refuses non-regular files); the
+# primitive must never follow or clobber the target.
+reset
+out="$(py "$PUB_JOB"'
+import os
+job = mk()
+path = j.job_path(job["id"])
+path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+victim = j.JOBS_DIR.parent / "victim"
+victim.write_text("SECRET")
+os.symlink(victim, path)
+rc = j.publish_new_job(job)
+print("exists" if rc == "exists" else "WRONG %r" % rc)
+print("intact" if victim.read_text() == "SECRET" else "CLOBBERED")
+assert list(j.JOBS_DIR.iterdir()) == [path]
+job2 = mk()
+p2 = j.job_path(job2["id"])
+os.mkfifo(p2)
+print("fifo-exists" if j.publish_new_job(job2) == "exists" else "FOLLOWED")')"
+assert_eq "$out" "exists
+intact
+fifo-exists" "planted symlink/FIFO at the final name is reported exists, never followed"
+
+# --- hostile temp name: a planted symlink at the pinned temp name ----------
+# Same pinning as the existing _write block: the security property is the
+# O_EXCL|O_NOFOLLOW open, not the unguessable suffix.
+reset
+out="$(py "$PUB_JOB"'
+import os, secrets
+import palwarden_jobs as j
+real = secrets.token_hex
+secrets.token_hex = lambda n: "cafebabe" if n == 4 else real(n)
+job = mk()
+path = j.job_path(job["id"])
+path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+victim = j.JOBS_DIR.parent / "victim2"
+victim.write_text("SECRET")
+tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}.cafebabe")
+os.symlink(victim, tmp)
+try:
+    j.publish_new_job(job)
+    print("FOLLOWED")
+except OSError:
+    print("refused" if victim.read_text() == "SECRET" else "CLOBBERED")')"
+assert_eq "$out" "refused" "a symlink at the temp name is refused, not followed"
+
+# --- oversized serialization is refused before any write --------------------
+reset
+out="$(py "$PUB_JOB"'
+job = mk(params={"reason": "x" * (j.MAX_JOB_BYTES)})
+try:
+    j.publish_new_job(job); print("ACCEPTED")
+except ValueError as exc:
+    print("refused" if "limit" in str(exc) or "size" in str(exc) else "other: %s" % exc)
+print("listed %d" % len(j.list_jobs()))')"
+assert_eq "$out" "refused
+listed 0" "an over-limit publication is refused before writing"
+
+# --- existing create/update replacement behavior is unchanged --------------
+# Tripwire for the S2 boundary: update_job still replaces atomically (the
+# worker's state machine depends on it); only publish_new_job is no-overwrite.
+reset
+out="$(py '
+import palwarden_jobs as j
+job = j.create_job("backup", {})
+j.update_job(job["id"], state="running")
+assert j.read_job(job["id"])["state"] == "running"
+print("ok")')"
+assert_eq "$out" "ok" "update_job replacement behavior unchanged"
+
 assert_report

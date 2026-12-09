@@ -1,3 +1,9 @@
+# Local overrides for the optional Discord-wake overlay (config, never secrets)
+docker/compose.discord.local.yaml
+# Local secret staging for the wake overlay (values must never be committed)
+docker/discord-bot/secrets/
+# Disposable integration scratch (tests/integration/test_discord_wake.sh)
+pw-s5a-*/
 # Python/runtime artifacts
 __pycache__/
 *.pyc
@@ -34,6 +40,9 @@ tests/fixtures/fake-server/Pal/Saved/SaveGames/0/*
 
 # Claude Code local state (permission allowlists, temp files)
 .claude/
+
+# Hermes local state (permission allowlists, temp files)
+.hermes/
 
 # Subagent-driven-development scratch state
 .superpowers/

@@ -55,7 +55,7 @@ class ConfigError(ValueError):
 SCHEMA = (
     ("IDLE_TIMEOUT", "int", 0, 10_080, 0),
     ("IDLE_CHECK_INTERVAL", "int", 1, 3_600, 60),
-    ("KNOCK_ENABLED", "bool", None, None, True),
+    ("KNOCK_ENABLED", "bool", None, None, False),
     ("KNOCK_COOLDOWN", "int", 1, 86_400, 600),
     ("KNOCK_TOKEN", "token", None, None, ""),
 )

@@ -822,49 +822,143 @@ assert_eq "$rc" "0" "wake tolerates a delayed supervisor flip (output: $out)"
 assert_contains "$out" "started" "delayed spawn still reports started, not error"
 reset_world   # the spawn-race wake left the service up; the fenced tests need a stopped world
 FGEN="$(lc_env python3 -c 'import palwarden_lifecycle as lc; print(lc.read_state()["generation"])')"  # rotations above moved it
-out="$(wake --fence-generation "$FGEN" --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
-assert_eq "$rc" "0" "a fenced wake matching the idle generation starts (output: $out)"
+
+# v2 (spec 10.2): the CLI claims a fence if ANY --fence-* flag appears and
+# then requires the complete tuple. Mint the exact flags against the real
+# clocks; mutations age the tuple deterministically without touching the
+# host clock.
+start_count() {  # starts issued so far (0 when the starter was never touched)
+  local n; n="$(grep -c '^start ' "$WORK/systemctl.log" 2>/dev/null || true)"
+  echo "${n:-0}"
+}
+fence_flags() {  # fence_flags <gen> [mutation]
+  lc_env python3 -c '
+import sys
+import palwarden_wake as w
+fence = w.mint_fence(sys.argv[1])
+mut = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else ""
+if mut == "boottime-expired":
+    now = w.read_boottime_ns()
+    fence["wake_admitted_boottime_ns"] = now - 30_000_000_000
+    fence["wake_expires_boottime_ns"] = now - 15_000_000_000
+elif mut == "epoch-expired":
+    fence["wake_expires_at"] = w.read_epoch_seconds() - 1
+elif mut == "wrong-boot":
+    fence["wake_boot_id"] = "00000000-1111-2222-3333-444444444444"
+elif mut == "drop-boot":
+    del fence["wake_boot_id"]
+elif mut == "version-3":
+    fence["wake_fence_version"] = 3
+flags = []
+for key, flag in (
+        ("wake_fence_version", "--fence-version"),
+        ("wake_generation", "--fence-generation"),
+        ("wake_expires_at", "--fence-expires-at"),
+        ("wake_boot_id", "--fence-boot-id"),
+        ("wake_admitted_boottime_ns", "--fence-admitted-boottime-ns"),
+        ("wake_expires_boottime_ns", "--fence-expires-boottime-ns")):
+    if key in fence:
+        flags += [flag, str(fence[key])]
+print(" ".join(flags))' "$1" "${2-}"
+}
+wake_fenced() { # wake_fenced <gen> [mutation]
+  # Forward fence_flags' canonical token stream to wake as ARRAY argv, so the
+  # call sites need no implicit word splitting/globbing (SC2046). The stream
+  # is only ever "--fence-<name> <value>" pairs with no whitespace, so a plain
+  # IFS read into an array is exact and glob-free. A failed or empty generator
+  # must NEVER reach wake with empty argv — that would be an unfenced start.
+  local flags
+  if ! flags="$(fence_flags "$@")"; then
+    echo "fixture: fence flag generator failed" >&2
+    return 1
+  fi
+  if [ -z "$flags" ]; then
+    echo "fixture: fence flag generator produced no flags" >&2
+    return 1
+  fi
+  local -a args=()
+  read -r -a args <<< "$flags"
+  local i
+  if [ $(( ${#args[@]} % 2 )) -ne 0 ]; then
+    echo "fixture: fence flag stream is not flag/value pairs" >&2
+    return 1
+  fi
+  for ((i = 0; i < ${#args[@]}; i += 2)); do
+    case "${args[i]}" in
+      --fence-*) ;;
+      *) echo "fixture: unexpected token in fence flag stream: ${args[i]}" >&2; return 1 ;;
+    esac
+  done
+  wake "${args[@]}"
+}
+# Failure propagation: an invalid generation makes the minting python fail;
+# wake_fenced must refuse WITHOUT invoking wake (empty argv would silently
+# wake UNFENCED). Observable property: non-zero rc and zero service starts.
+wake_fenced "not-a-32-hex-generation" >/dev/null 2>&1; rc=$?
+assert_ne "$rc" "0" "wake_fenced fails when the flag generator fails (rc=$rc)"
+assert_eq "$(start_count)" "0" "a failed flag generator issues no start (never unfenced)"
+out="$(wake_fenced "$FGEN" 2>&1)"; rc=$?
+assert_eq "$rc" "0" "a v2-fenced wake matching the idle generation starts (output: $out)"
 assert_eq "$(grep -c '^start ' "$WORK/systemctl.log" 2>/dev/null || true)" "1" \
   "the fenced wake issued exactly one start"
 
-# Expired: refused before start_if_down — even an already-running world is not
-# reported, because the request itself is stale.
-rm -f "$WORK/systemctl.log"
-out="$(wake --fence-generation "$FGEN" --fence-expires-at "$((FNOW - 1))" 2>&1)"; rc=$?
-assert_eq "$rc" "65" "an expired fenced wake is refused (65)"
+# Elapsed expiry (BOOTTIME) while the epoch deadline has NOT passed: the
+# elapsed clock is authoritative; refused with zero starts.
+reset_world
+out="$(wake_fenced "$FGEN" boottime-expired 2>&1)"; rc=$?
+assert_eq "$rc" "65" "an elapsed-expired v2 wake is refused (65)"
 assert_contains "$out" "expired" "the refusal says expired"
-starts0="$(grep -c '^start ' "$WORK/systemctl.log" 2>/dev/null || true)"
-assert_eq "${starts0:-0}" "0" "an expired wake issues no start"
+assert_eq "$(start_count)" "0" "an elapsed-expired wake issues no start"
+
+# Epoch expiry (wall deadline passed, elapsed window still open): refused.
+reset_world
+out="$(wake_fenced "$FGEN" epoch-expired 2>&1)"; rc=$?
+assert_eq "$rc" "65" "an epoch-expired v2 wake is refused (65)"
+assert_contains "$out" "expired" "the epoch refusal says expired"
+assert_eq "$(start_count)" "0" "an epoch-expired wake issues no start"
+
+# Fenced to a different host boot: refused.
+reset_world
+out="$(wake_fenced "$FGEN" wrong-boot 2>&1)"; rc=$?
+assert_eq "$rc" "65" "a wake fenced to another host boot is refused (65)"
+assert_contains "$out" "boot" "the refusal names the boot"
+assert_eq "$(start_count)" "0" "a wrong-boot wake issues no start"
 
 # Generation rotated (maintenance ran, or the runtime restarted): refused.
 lc_env python3 -c 'import palwarden_lifecycle as lc; lc.write_state("idle", rotate=True, force=True)'
 reset_world
-out="$(wake --fence-generation "$FGEN" --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
+out="$(wake_fenced "$FGEN" 2>&1)"; rc=$?
 assert_eq "$rc" "65" "a wake for a rotated generation is refused (65)"
 assert_contains "$out" "generation" "the refusal names the generation"
-starts0="$(grep -c '^start ' "$WORK/systemctl.log" 2>/dev/null || true)"
-assert_eq "${starts0:-0}" "0" "a rotated-generation wake issues no start"
+assert_eq "$(start_count)" "0" "a rotated-generation wake issues no start"
 
 # Active maintenance: refused even with the CURRENT generation.
 lc_env python3 -c 'import palwarden_lifecycle as lc; lc.write_state("active", "update", rotate=True, force=True)'
 FGEN2="$(lc_env python3 -c 'import palwarden_lifecycle as lc; print(lc.read_state()["generation"])')"
 reset_world
-out="$(wake --fence-generation "$FGEN2" --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
+out="$(wake_fenced "$FGEN2" 2>&1)"; rc=$?
 assert_eq "$rc" "65" "a wake during active maintenance is refused (65)"
-assert_contains "$out" "active" "the refusal names the active status"
-starts0="$(grep -c '^start ' "$WORK/systemctl.log" 2>/dev/null || true)"
-assert_eq "${starts0:-0}" "0" "an active-maintenance wake issues no start"
+assert_contains "$out" "not idle" "the refusal says the lifecycle is not idle"
+assert_eq "$(start_count)" "0" "an active-maintenance wake issues no start"
 
 # Missing state reads unknown: fail closed. Unsafe too.
 rm -rf "$WORK/state"
-out="$(wake --fence-generation "$FGEN2" --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
+out="$(wake_fenced "$FGEN2" 2>&1)"; rc=$?
 assert_eq "$rc" "65" "a wake with no state file fails closed (65)"
 lc_env python3 -c 'import palwarden_lifecycle as lc; lc.ensure_state(); lc.write_state("unsafe", "restore")'
 FGEN3="$(lc_env python3 -c 'import palwarden_lifecycle as lc; print(lc.read_state()["generation"])')"
-out="$(wake --fence-generation "$FGEN3" --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
+out="$(wake_fenced "$FGEN3" 2>&1)"; rc=$?
 assert_eq "$rc" "65" "a wake against an unsafe marker is refused (65)"
 
-# Flag hygiene: all-or-nothing, and the generation must be well-formed.
+# Flag hygiene: claiming a fence means the COMPLETE v2 tuple. A legacy
+# epoch-only pair is refused outright, never downgraded or upgraded.
+out="$(wake --fence-generation "$FGEN2" --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
+assert_eq "$rc" "64" "a legacy epoch-only fenced invocation is refused (64)"
+assert_contains "$out" "legacy" "the refusal names the legacy shape"
+out="$(wake_fenced "$FGEN2" drop-boot 2>&1)"; rc=$?
+assert_eq "$rc" "64" "a partial v2 tuple (no boot id) is a usage error (64)"
+out="$(wake_fenced "$FGEN2" version-3 2>&1)"; rc=$?
+assert_eq "$rc" "64" "a fence claiming version 3 is a usage error (64)"
 out="$(wake --fence-generation "$FGEN2" 2>&1)"; rc=$?
 assert_eq "$rc" "64" "a fence generation without an expiry is a usage error (64)"
 out="$(wake --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
@@ -881,7 +975,7 @@ import palwarden_lifecycle as lc, time
 fd = lc.acquire(timeout=5)
 time.sleep(2)
 lc.release(fd)' & sleep 0.3
-  out="$(wake --fence-generation "$FGEN2" --fence-expires-at "$((FNOW + 60))" 2>&1)"; rc=$?
+  out="$(wake_fenced "$FGEN2" 2>&1)"; rc=$?
   wait
   exit $rc
 ) ; rc=$?

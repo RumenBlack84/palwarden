@@ -257,6 +257,25 @@ itself).
 Ordinary recovery procedures — a failed restore, changing the schedule — are in
 [`palworld-service-runbook.md`](palworld-service-runbook.md) §15.
 
+### Discord wake sidecar (optional)
+
+A third way to start the server — after the UDP knock and the panel's
+`server_wake` job — comes in from Discord. It is a separate, opt-in
+container (`wake-bot`) plus a tiny daemon (`palwarden-waked serve`, s6
+service `wake-api`) inside the main container. The trust chain is deliberately
+narrow: Discord delivers a verified slash-command interaction to the bot; the
+bot asserts the player's identity to the daemon over a dedicated Unix socket
+(one scoped bearer credential, `POST /api/wake` + receipt `GET` only — no
+panel, REST, file or job routes); the daemon admits the request through the
+same idle/generation/queue checks the panel uses, records an idempotent
+receipt and quota reservation in its own SQLite store, and publishes a fixed
+`server_wake` job that root `palwarden-jobd` executes under the lifecycle
+lock. The bot shares no network, PID or volume with the game beyond the
+read-only socket mount, and holds the Discord token the main container never
+sees. Execution-time v2 fences (boot id + monotonic clock) keep a stale or
+rolled-back wake from ever starting the server. Full operator guide:
+[`discord-bot-setup.md`](discord-bot-setup.md).
+
 ## Data / state directories
 
 | Location | Owner | Purpose |
@@ -269,6 +288,7 @@ Ordinary recovery procedures — a failed restore, changing the schedule — are
 | `/etc/palworld` | mixed | `settings.env`, `notify.env`, `engine.env`, templates. |
 | `/var/lib/palworld` | root/palworld | `metrics.sqlite3`, `public-info.env`, `service-events.json` (last observed service state), and in the container `backup.env` (the schedule; `/etc/palworld/backup.env` on bare metal). |
 | `/var/lib/palworld/jobs` | `palworld` (0700) | Control-plane job queue: `<id>.json` per job. Written by the web UI, executed by `palwarden-jobd`. |
+| `/var/lib/palworld/wake` | `steam` (0600 DB) | Discord `/wake` receipt/quota store (`receipts.sqlite3`) — container-only, overlay opt-in; survives recreation. |
 | `/var/lib/palworld/uploads` | `palworld` (0700) | Upload staging for the backup panel. Written by the web UI, read (and emptied) by `palworld-restore --import`. |
 | `/opt/palworld/restore-scratch` | `root` (0700) | Where `palworld-restore` copies an archive to validate it. Root-owned *and* under a root-owned parent — see below. |
 | `/var/log/palworld` | palworld | `server.log`. |

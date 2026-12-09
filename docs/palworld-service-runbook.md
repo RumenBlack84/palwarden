@@ -1013,6 +1013,15 @@ knock wake") turns either one on or off with no service or container restart.
 ships no units for them yet — the always-on pairing is container-only for now;
 a systemd deployment is a known follow-up.
 
+A third, **opt-in** wake path exists alongside these two: the Discord `/wake`
+sidecar, where an eligible player asks from Discord and the request is
+admitted through the same lifecycle-locked `server_wake` job path and the same
+global `KNOCK_COOLDOWN` described below (a manual stop therefore stays
+wake-eligible; maintenance and unsafe/unknown lifecycle states refuse it).
+It is container-only, off by default, and documented separately in
+[`discord-bot-setup.md`](discord-bot-setup.md); this section stays the
+reference for the lifecycle protocol all wake paths share.
+
 **Wake holds the lifecycle lock while the world loads.** A wake transaction
 keeps the lifecycle lock through its REST-readiness poll — with the real game
 that is the world load, typically a minute and bounded by
@@ -1028,7 +1037,7 @@ restart/stop right after a wake.
 |---|---|---|
 | `IDLE_TIMEOUT` | `0` (off) | minutes of observed emptiness before a graceful stop; `0` disables; >=30 recommended |
 | `IDLE_CHECK_INTERVAL` | `60` | seconds between idle ticks (1..3600) |
-| `KNOCK_ENABLED` | `true` | UDP listener on the internal game port while the server is down |
+| `KNOCK_ENABLED` | `false` | Opt-in UDP listener on the internal game port while the server is down; inactive with Discord wake enabled |
 | `KNOCK_COOLDOWN` | `600` | seconds a wake must wait since the last one (1..86400) |
 | `KNOCK_TOKEN` | empty | shared secret a packet must match; empty = open doorbell |
 

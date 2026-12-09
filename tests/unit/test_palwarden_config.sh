@@ -68,11 +68,40 @@ expect_err() {
 # ---------------------------------------------------------------------------
 # A. Built-in defaults (no file, no env): exactly the five keys, typed.
 # ---------------------------------------------------------------------------
+expect_ok "Docker service selection: only Discord wake suppresses the UDP listener" \
+'
+import os, pathlib, subprocess
+
+entrypoint = pathlib.Path(os.environ["PYTHONPATH"]).parent / "docker/entrypoint.sh"
+lines = entrypoint.read_text().splitlines()
+def section(first, last):
+    assert lines.count(first) == 1 and lines.count(last) == 1
+    start, end = lines.index(first), lines.index(last)
+    assert 0 < end - start <= 24
+    return "\n".join(lines[start:end+1])
+
+parser_start = lines.index("WAKE_ENABLED=false")
+parser_end = lines.index("fi", parser_start)
+assert lines.count("WAKE_ENABLED=false") == 1 and 0 < parser_end - parser_start <= 16
+parser = "\n".join(lines[parser_start:parser_end+1])
+selection = section("  # Without Discord wake, supervise UDP knock so the saved opt-in can be",
+                    "  enable_service idle-watch")
+script = "set -eu\nlog() { :; }\nenable_service() { printf \"%s\\n\" \"$1\"; }\n" + parser + "\n" + selection
+for wake in ("true", "on", "yes", "1", "false", "off", "no", "0", ""):
+    r = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", script],
+                       env={"MODE": "embedded", "PALWARDEN_WAKE_ENABLED": wake,
+                            "KNOCK_ENABLED": "true"}, text=True, capture_output=True,
+                       check=True, timeout=5)
+    expected = ["idle-watch"] if wake in ("true", "on", "yes", "1") else ["palworld-knock", "idle-watch"]
+    assert r.stdout.splitlines() == expected, (wake, r.stdout)
+print("ok")
+'
+
 expect_ok "defaults: all five keys resolve with built-in values, typed" \
 '
 import palwarden_ops as ops
 c = ops.resolve()
-assert c == {"IDLE_TIMEOUT": 0, "IDLE_CHECK_INTERVAL": 60, "KNOCK_ENABLED": True,
+assert c == {"IDLE_TIMEOUT": 0, "IDLE_CHECK_INTERVAL": 60, "KNOCK_ENABLED": False,
              "KNOCK_COOLDOWN": 600, "KNOCK_TOKEN": ""}, c
 assert isinstance(c["IDLE_TIMEOUT"], int) and not isinstance(c["IDLE_TIMEOUT"], bool)
 assert isinstance(c["KNOCK_ENABLED"], bool)
@@ -114,16 +143,16 @@ import palwarden_ops as ops
 c = ops.resolve()
 assert c["IDLE_TIMEOUT"] == 45 and c["KNOCK_COOLDOWN"] == 1800
 assert c["KNOCK_TOKEN"] == "synthetic-env-token"
-assert c["IDLE_CHECK_INTERVAL"] == 60 and c["KNOCK_ENABLED"] is True
+assert c["IDLE_CHECK_INTERVAL"] == 60 and c["KNOCK_ENABLED"] is False
 print("ok")
 '
 
-expect_ok "env: empty non-secret env selects defaults (idle off, knock on)" \
+expect_ok "env: empty non-secret env selects defaults (idle off, knock off)" \
     "IDLE_TIMEOUT=" "KNOCK_ENABLED=" \
 '
 import palwarden_ops as ops
 c = ops.resolve()
-assert c["IDLE_TIMEOUT"] == 0 and c["KNOCK_ENABLED"] is True, c
+assert c["IDLE_TIMEOUT"] == 0 and c["KNOCK_ENABLED"] is False, c
 print("ok")
 '
 
@@ -263,7 +292,7 @@ import palwarden_ops as ops
 expected = (
     "IDLE_TIMEOUT=\"0\"\n"
     "IDLE_CHECK_INTERVAL=\"60\"\n"
-    "KNOCK_ENABLED=\"true\"\n"
+    "KNOCK_ENABLED=\"false\"\n"
     "KNOCK_COOLDOWN=\"600\"\n"
     "KNOCK_TOKEN=\"\"\n"
 )
@@ -506,7 +535,7 @@ cur["KNOCK_TOKEN"] = "synthetic-token-01"
 m = ops.merge(cur, {"IDLE_TIMEOUT": 45, "IDLE_CHECK_INTERVAL": 30})
 assert m["IDLE_TIMEOUT"] == 45 and m["IDLE_CHECK_INTERVAL"] == 30
 assert m["KNOCK_TOKEN"] == "synthetic-token-01"
-assert m["KNOCK_ENABLED"] is True and m["KNOCK_COOLDOWN"] == 600
+assert m["KNOCK_ENABLED"] is False and m["KNOCK_COOLDOWN"] == 600
 assert set(m) == set(ops.KEYS)
 print("ok")
 '
@@ -574,7 +603,7 @@ v = ops.public_view(cur)
 assert set(v) == {"IDLE_TIMEOUT", "IDLE_CHECK_INTERVAL", "KNOCK_ENABLED",
                   "KNOCK_COOLDOWN", "token_configured"}, v
 assert v["token_configured"] is True
-assert v["IDLE_TIMEOUT"] == 0 and v["KNOCK_ENABLED"] is True
+assert v["IDLE_TIMEOUT"] == 0 and v["KNOCK_ENABLED"] is False
 assert isinstance(v["IDLE_TIMEOUT"], int) and isinstance(v["KNOCK_ENABLED"], bool)
 assert "KNOCK_TOKEN" not in v
 assert "synthetic-token-01" not in json.dumps(v)
@@ -639,12 +668,12 @@ run_cli() {
 rm -f "$OPS"
 out="$(run_cli "seed" 2>&1)"; rc=$?
 assert_eq "$rc" "0" "cli seed: absent file, no seeds -> exit 0"
-assert_eq "$(cat "$OPS")" "$(printf 'IDLE_TIMEOUT="0"\nIDLE_CHECK_INTERVAL="60"\nKNOCK_ENABLED="true"\nKNOCK_COOLDOWN="600"\nKNOCK_TOKEN=""\n')" \
+assert_eq "$(cat "$OPS")" "$(printf 'IDLE_TIMEOUT="0"\nIDLE_CHECK_INTERVAL="60"\nKNOCK_ENABLED="false"\nKNOCK_COOLDOWN="600"\nKNOCK_TOKEN=""\n')" \
     "cli seed: complete default file (all five keys, canonical bytes)"
 assert_eq "$(stat -c '%a' "$OPS")" "640" "cli seed: file mode 0640"
 
 rm -f "$OPS"
-out="$(run_cli "IDLE_TIMEOUT=240" "KNOCK_TOKEN=合成-token\$x" "seed" 2>&1)"; rc=$?
+out="$(run_cli "IDLE_TIMEOUT=240" "KNOCK_ENABLED=true" "KNOCK_TOKEN=合成-token\$x" "seed" 2>&1)"; rc=$?
 assert_eq "$rc" "0" "cli seed: env seeds accepted -> exit 0"
 assert_eq "$(cat "$OPS")" "$(printf 'IDLE_TIMEOUT="240"\nIDLE_CHECK_INTERVAL="60"\nKNOCK_ENABLED="true"\nKNOCK_COOLDOWN="600"\nKNOCK_TOKEN="\\u5408\\u6210-token$x"\n')" \
     "cli seed: seeds land as canonical JSON data (unicode escaped, $ inert)"

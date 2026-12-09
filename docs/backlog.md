@@ -258,6 +258,35 @@ two tiers:
   game patch; a bug corrupts someone's exported character. Only attempt after
   the item-9 reader has survived a couple of game updates unmodified.
 
+## 12. Discord wake bot network-policy sidecar — deferred hardening
+
+Status: optional future work, **not a current release prerequisite**.
+
+The current deployment decision retains the two-container, unprivileged bot
+and dedicated Unix-domain wake socket. The wake-only credential does not grant
+panel or game REST administrator access. The operator accepts that a
+host-published WebUI may remain network-reachable from the bot, with its separate
+authentication and mutation protections still enforced. This is authenticated
+reachability, **not complete management-network isolation**; a compromised bot
+could still attempt authentication attacks or exploit a reachable service.
+
+Possible future hardening: add a dedicated Docker network-policy/egress
+container, keeping the bot unprivileged and separate from the main/host network
+namespace. Preserve the wake-only Unix socket rather than proxying the panel or
+REST API. A proposed policy would allow necessary DNS and public HTTPS while
+denying private/special/internal destinations on all ports, with explicit IPv6
+handling and configurable resolver/deny ranges. Publicly exposed management
+endpoints, including HTTPS reverse proxies, need additional destination policy;
+private-range denial alone does not cover them.
+
+Before implementation, review the additional container and capability footprint,
+cold boot, automatic restarts, provider recreation and stale network namespaces;
+Compose startup ordering alone is insufficient. Verify actual management denial
+alongside working DNS/Discord, unchanged operator access, credential/socket
+separation and safe recovery. Do not add host systemd units, host networking or
+a Docker socket as an implicit dependency. This option needs a separate design
+and approval; no policy sidecar or temporary-root bootstrap is currently selected.
+
 ## Prioritized next steps
 
 1. ~~Add crash/restart watchdog summary.~~ — done, see item 8.
