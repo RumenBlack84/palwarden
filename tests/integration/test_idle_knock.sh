@@ -110,9 +110,9 @@ itest_track_image "$IMG"
 
 # =============================================================================
 # Scenario 2 — idle stop -> UDP wake, with REAL eligibility and REAL sockets.
-# Fresh ops volume seeded with IDLE_TIMEOUT=1 minute. The fake game really
-# binds UDP 8211 (conflict with the helper by design); the REST stub answers
-# the sampler with the schema-valid EMPTY players list.
+# Fresh ops volume seeded with IDLE_TIMEOUT=1 minute and UDP knock opted in.
+# The fake game really binds UDP 8211 (conflict with the helper by design);
+# the REST stub answers the sampler with the schema-valid EMPTY players list.
 # =============================================================================
 # Created EXPLICITLY with a creation-time ownership token (not implicitly by
 # `docker run`, which cannot label): the token is what lets cleanup prove the
@@ -123,9 +123,11 @@ run_c "$C" -v "$FAKE":/opt/palworld/server -v "$OPS_VOL":/var/lib/palwarden-ops 
   -e ADMIN_PASSWORD="$PW_IT" -e FPS_SAMPLE_INTERVAL=2 \
   -e UPDATE_ON_START=false \
   -e IDLE_TIMEOUT=1 -e IDLE_CHECK_INTERVAL=5 \
+  -e KNOCK_ENABLED=true \
   -p "127.0.0.1:$HOSTPORT:8211/udp" "$IMG" \
   || { fail "2: could not start the fixture container (name collision or docker error)"; assert_report; exit 1; }
 wait_svc "$C" palworld-server up 120 || fail "2: fake game did not come up"
+assert_rc 0 docker exec "$C" grep -Fxq 'KNOCK_ENABLED="true"' /var/lib/palwarden-ops/palwarden.env
 docker cp "$STUB" "$C":/stub.py >/dev/null
 docker exec -d "$C" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
 # The stub must answer before evidence counts; bounded poll through the API
