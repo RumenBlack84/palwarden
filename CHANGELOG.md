@@ -12,6 +12,8 @@ release pipeline; this file is the curated, in-repo history.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-09
+
 ### Added
 - Optional Discord `/wake` sidecar (player-initiated server wake). Including
   `docker/compose.discord.yaml` opts in: a separate non-root `wake-bot`

@@ -50,4 +50,8 @@ jobs:
       # builds the image and runs container scenarios with dummy servers + a
       # fake SteamCMD — it does NOT download the real ~5GB game.
       - name: Run unit + integration tests
-        run: ./tests/run.sh --integration
+        run: |
+          # Docker fixtures require a private scratch root, not host /tmp.
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
+          export TMPDIR
+          ./tests/run.sh --integration
