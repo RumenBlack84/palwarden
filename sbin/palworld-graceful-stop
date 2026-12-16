@@ -26,35 +26,25 @@ if [[ -z "$_pw_lc_helper" ]]; then
     _pw_lc_helper=/usr/local/lib
   fi
 fi
-source "$_pw_lc_helper/palwarden-lifecycle-bash" 2>/dev/null || true
-declare -F palworld_lifecycle_maybe_acquire >/dev/null \
-  || palworld_lifecycle_maybe_acquire() { :; }
-palworld_lifecycle_maybe_acquire "$@"
-# Accept legacy notice options for existing callers. s6 stops immediately.
+source "$_pw_lc_helper/palwarden-lifecycle-bash"
+original=("$@")
+stop_args=()
+usage() { echo "Usage: $0 [--wait seconds] [--message text] [--stop-timeout seconds]" >&2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --wait|-w|--message|-m) shift 2 ;;
-    *) echo "Usage: $0 [--wait seconds] [--message text]" >&2; exit 64 ;;
+    --wait|-w) [[ $# -ge 2 ]] || { usage; exit 64; }; stop_args+=("--wait=$2"); shift 2 ;;
+    --message|-m) [[ $# -ge 2 ]] || { usage; exit 64; }; stop_args+=("--message=$2"); shift 2 ;;
+    --stop-timeout) [[ $# -ge 2 ]] || { usage; exit 64; }; stop_args+=("--timeout=$2"); shift 2 ;;
+    --help|-h) usage; exit 0 ;;
+    *) usage; exit 64 ;;
   esac
 done
-
-# Bring the s6 longrun down with SIGINT so the world is saved.
-PATH="/command:$PATH"   # ensure s6 tools are reachable
-svcdir="${PALWARDEN_S6_SVC_DIR:-/run/service}/palworld-server"
-if [[ "${PALWARDEN_MODE:-embedded}" != "embedded" || ! -d "$svcdir" ]]; then
-  echo "The embedded Palworld s6 service is unavailable." >&2
-  exit 1
-fi
-palworld_notify start "graceful stop requested (container); bringing the server service down (SIGINT save)."
-# Mark wanted-down BEFORE the stop: s6-svc -d creates no marker file, and
-# idle-watch/knock classify stopped vs crash-backoff by its presence.
-if declare -F palworld_wanted_down_mark >/dev/null; then
-    palworld_wanted_down_mark
+palworld_lifecycle_maybe_acquire "${original[@]}"
+if result=$(palworld_supervised stop "${stop_args[@]}"); then
+    echo "$result"
+    palworld_notify success "$result"
 else
-    mkdir -p "$svcdir" 2>/dev/null || true
-    : > "$svcdir/down" 2>/dev/null || true
+    rc=$?
+    palworld_notify error "Graceful stop failed; inspect the service before retrying."
+    exit "$rc"
 fi
-s6-svc -wD -d "$svcdir"
-palworld_notify success "server service stopped (container)."
-echo "server service stopped."
-exit 0

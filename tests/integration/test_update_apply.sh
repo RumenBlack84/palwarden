@@ -74,7 +74,7 @@ assert_eq "$(buildid)" "100" "starts at buildid 100"
 pid_before="$(runpid)"
 
 # --- Simulate a new build (remote 200 > local 100) and apply it -------------
-out="$(docker exec -e PALWORLD_STEAMCMD=/fake-steamcmd -e STUB_REMOTE_BUILDID=200 "$C" palworld-update 2>&1)"; rc=$?
+out="$(docker exec -e PALWORLD_STEAMCMD=/fake-steamcmd -e STUB_REMOTE_BUILDID=200 "$C" palworld-update --wait 1 2>&1)"; rc=$?
 assert_eq "$rc" "0" "update-apply exits 0"
 assert_contains "$out" "update complete" "reports update complete"
 assert_eq "$(buildid)" "200" "manifest bumped to new build 200"
@@ -94,7 +94,7 @@ assert_contains "$events" "Palworld update completed" "marker: update completed"
 
 # --- No-op case: already current (remote == local == 200) -> no restart ------
 pid_now="$(runpid)"
-out="$(docker exec -e PALWORLD_STEAMCMD=/fake-steamcmd -e STUB_REMOTE_BUILDID=200 "$C" palworld-update 2>&1)"; rc=$?
+out="$(docker exec -e PALWORLD_STEAMCMD=/fake-steamcmd -e STUB_REMOTE_BUILDID=200 "$C" palworld-update --wait 1 2>&1)"; rc=$?
 assert_eq "$rc" "0" "no-op update exits 0"
 assert_contains "$out" "no Palworld update available" "no-op reports current"
 assert_eq "$(runpid)" "$pid_now" "no-op does not restart the server"

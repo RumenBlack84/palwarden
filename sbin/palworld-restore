@@ -1491,28 +1491,8 @@ def _safety_backup() -> str | None:
     return name
 
 
-def _service_active() -> bool:
-    """True when the game server is running, via the same command everything else
-    in this repo asks with (and which the container shim answers from s6)."""
-    rc, _ = _run([SYSTEMCTL, "is-active", "--quiet", SERVICE_UNIT])
-    return rc == 0
-
-
 def _graceful_stop(wait: int | None) -> None:
-    """Stop the server, tolerating "already stopped". Raises on a real failure.
-
-    The server being down is the *expected* state for a restore — it is why the
-    operator is here — so a stop that fails because there was nothing to stop
-    must not abort. But "ignore the exit code" would equally swallow a stop that
-    genuinely could not stop a *running* server, and replacing the world under a
-    live server corrupts both the restore and the save the server then writes.
-
-    So the postcondition decides, not the exit code: a non-zero stop is tolerated
-    only when the server is demonstrably not running. This is a real shape, not a
-    hypothetical: `s6-svc -d` on a service directory that does not exist yet
-    (fresh container, server service not yet selected) exits non-zero with
-    nothing running.
-    """
+    """Require a confirmed, supervised stop (including an already-asleep game)."""
     argv = [str(SBIN / "palworld-graceful-stop")]
     if wait is not None:
         argv += ["--wait", str(wait)]
@@ -1520,12 +1500,8 @@ def _graceful_stop(wait: int | None) -> None:
     if rc == 0:
         print("stop: graceful stop completed.")
         return
-    if _service_active():
-        raise archive.ArchiveError(
-            f"graceful stop failed (exit {rc}) and {SERVICE_UNIT} is still "
-            f"active; refusing to replace the world under a running server")
-    print(f"stop: graceful stop exited {rc}, but {SERVICE_UNIT} is not active - "
-          f"treating it as already stopped.")
+    raise archive.ArchiveError(
+        f"graceful stop failed (exit {rc}); shutdown unconfirmed, refusing to replace the world")
 
 
 def _resolve_account() -> tuple[int, int]:
@@ -1728,26 +1704,10 @@ def _confirm_startup(timeout: int) -> str:
 def _require_answerable_service_state() -> None:
     """Refuse --restore where "is the server running?" has no truthful answer.
 
-    `_graceful_stop` tolerates a failed stop *only* when the service is
-    demonstrably inactive, and that logic is only as good as `is-active`. In
-    `PALWARDEN_MODE=external` it is not good at all: there is no `palworld-server`
-    s6 service in that mode, so `docker/shims/systemctl` finds nothing for
-    `s6-svstat`, falls through to `pgrep -f PalServer-Linux-Shipping`, and finds
-    nothing there either — because the game is running on another host entirely. A
-    stop that failed against a live external server therefore reports "not
-    active", `_graceful_stop` prints "treating it as already stopped", and the
-    restore replaces `Pal/Saved` under a running server: the exact outcome that
-    branch exists to prevent, produced by the branch itself.
-
-    So an unanswerable question is refused rather than read as "inactive". This is
-    a refusal and not a best-effort attempt for a second reason as well: `systemctl
-    start` has nothing to start in external mode either, so the restore as
-    currently written would replace the world and *then* report failure. Refusing
-    up front is the only version of this that cannot destroy a world.
-
-    Gated on PALWARDEN_MODE rather than on probing for a service directory: the
-    mode is what the entrypoint decides everything else from and is inherited
-    by every job.
+    External mode has no local game supervisor. Refuse before staging or backing
+    up anything: a local inactivity check says nothing about a remote server.
+    Embedded restore also requires the supervised stop helper to confirm down;
+    a failed stop is never reinterpreted as already stopped.
     """
     if PALWARDEN_MODE == "external":
         raise archive.ArchiveError(

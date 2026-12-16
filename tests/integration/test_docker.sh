@@ -154,7 +154,15 @@ rp1="$(docker exec "$B" s6-svstat /run/service/palworld-server | grep -oE 'pid [
 docker exec "$B" palworld-graceful-restart --startup-timeout 3 >/dev/null 2>&1
 docker exec "$B" sh -c 'sleep 4'
 rp2="$(docker exec "$B" s6-svstat /run/service/palworld-server | grep -oE 'pid [0-9]+' | grep -oE '[0-9]+')"
+assert_ne "$rp2" "" "D: the restarted game actually has a supervised PID"
 assert_ne "$rp1" "$rp2" "D: graceful restart cycled the server service"
+
+# With the same game asleep and no REST listener, even a 300-second notice
+# option must be a fast no-op. `timeout` is a fixture escape hatch only.
+assert_rc 0 docker exec "$B" palworld-graceful-stop --wait 0 --stop-timeout 15
+assert_rc 0 docker exec "$B" timeout 5 palworld-graceful-stop --wait 300
+out="$(docker exec "$B" s6-svstat -o up,wantedup,normallyup /run/service/palworld-server)"
+assert_eq "$out" 'false false false' "D: a repeated stop leaves the game asleep"
 
 # --- Scenario E: graceful shutdown saves the world --------------------------
 FAKE_E="$(fake_copy e)" || { fail "E: fixture copy failed"; assert_report; exit 1; }

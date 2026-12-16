@@ -36,8 +36,12 @@ __palwarden_lc_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)"
 # crash-backoff, which is precisely the distinction knock/idle depend on.
 palworld_wanted_down_mark() {
     local svcdir="${PALWARDEN_S6_SVC_DIR:-/run/service}/palworld-server"
-    mkdir -p "$svcdir" 2>/dev/null || true
-    : > "$svcdir/down" 2>/dev/null || true
+    [[ -d "$svcdir" && ! -L "$svcdir/down" ]] && : > "$svcdir/down"
+}
+
+palworld_supervised() {
+    PATH="/command:$PATH" PYTHONPATH="${__palwarden_lc_dir}${PYTHONPATH:+:${PYTHONPATH}}" \
+        python3 -m palwarden_supervised "$@"
 }
 
 palworld_wanted_down_clear() {

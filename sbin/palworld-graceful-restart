@@ -26,23 +26,32 @@ if [[ -z "$_pw_lc_helper" ]]; then
     _pw_lc_helper=/usr/local/lib
   fi
 fi
-source "$_pw_lc_helper/palwarden-lifecycle-bash" 2>/dev/null || true
-declare -F palworld_lifecycle_maybe_acquire >/dev/null \
-  || palworld_lifecycle_maybe_acquire() { :; }
-palworld_lifecycle_maybe_acquire "$@"
+source "$_pw_lc_helper/palwarden-lifecycle-bash"
+original=("$@")
 startup_timeout=180
+stop_args=()
 apply_config=0
 apply_engine=0
+usage() { echo "Usage: $0 [--wait seconds] [--message text] [--stop-timeout seconds] [--startup-timeout seconds] [--apply-config] [--apply-engine]" >&2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    # Legacy notice options remain accepted; the s6 stop is immediate.
-    --wait|-w|--empty-wait|--message|-m|--empty-message) shift 2 ;;
-    --startup-timeout) startup_timeout="$2"; shift 2 ;;
+    --wait|-w) [[ $# -ge 2 ]] || { usage; exit 64; }; stop_args+=("--wait=$2"); shift 2 ;;
+    --message|-m) [[ $# -ge 2 ]] || { usage; exit 64; }; stop_args+=("--message=$2"); shift 2 ;;
+    --stop-timeout) [[ $# -ge 2 ]] || { usage; exit 64; }; stop_args+=("--timeout=$2"); shift 2 ;;
+    --startup-timeout) [[ $# -ge 2 ]] || { usage; exit 64; }; startup_timeout="$2"; shift 2 ;;
+    # Legacy compatibility: these options were unused in Docker.
+    --empty-wait|--empty-message) [[ $# -ge 2 ]] || { usage; exit 64; }; shift 2 ;;
     --apply-config) apply_config=1; shift ;;
     --apply-engine) apply_engine=1; shift ;;
-    *) echo "Usage: $0 [--wait seconds] [--empty-wait seconds] [--message text] [--empty-message text] [--startup-timeout seconds] [--apply-config] [--apply-engine]" >&2; exit 64 ;;
+    --help|-h) usage; exit 0 ;;
+    *) usage; exit 64 ;;
   esac
 done
+if [[ ! "$startup_timeout" =~ ^[0-9]{1,3}$ ]] || (( 10#$startup_timeout < 1 || 10#$startup_timeout > 900 )); then
+    echo "--startup-timeout must be 1–900 seconds" >&2
+    exit 64
+fi
+palworld_lifecycle_maybe_acquire "${original[@]}"
 
 # --apply-config / --apply-engine run the corresponding apply tool in the one
 # window where it is safe: after the server has fully stopped and before it is
@@ -81,56 +90,19 @@ run_applies() {
   fi
 }
 
-# s6 supervises the game directly; its down signal is SIGINT so it saves on exit.
-PATH="/command:$PATH"   # ensure s6 tools are reachable
-svcdir="${PALWARDEN_S6_SVC_DIR:-/run/service}/palworld-server"
-if [[ "${PALWARDEN_MODE:-embedded}" != "embedded" || ! -d "$svcdir" ]]; then
-  echo "The embedded Palworld s6 service is unavailable." >&2
-  exit 1
+/usr/local/sbin/palworld-fps mark "graceful restart requested" --category restart --details "embedded lifecycle" >/dev/null 2>&1 || true
+if ! palworld_supervised stop "${stop_args[@]}"; then
+    palworld_notify error "Graceful restart aborted: shutdown was not confirmed; no config applied or start issued."
+    exit 1
 fi
-api_bin="${PALWORLD_API_BIN:-/usr/local/sbin/palworld-api}"
-palworld_notify start "graceful restart requested (container); restarting the server service (SIGINT save)."
-/usr/local/sbin/palworld-fps mark "graceful restart requested" --category restart --details "container s6 restart" >/dev/null 2>&1 || true
-# Bring the service down (s6 sends the service's down-signal = SIGINT, so the
-# world saves), wait until it's fully down, run any requested config applies
-# while nothing can rewrite the files, then bring it back up.
-# Marker discipline around the stop/start (see palworld-lifecycle-bash):
-# down+marker = stopped (knock may arm); up without marker = running.
-if declare -F palworld_wanted_down_mark >/dev/null; then
-    palworld_wanted_down_mark
-else
-    mkdir -p "$svcdir" 2>/dev/null || true
-    : > "$svcdir/down" 2>/dev/null || true
-fi
-s6-svc -wD -T $(( startup_timeout * 1000 )) -d "$svcdir" || true
 run_applies
-if declare -F palworld_wanted_down_clear >/dev/null; then
-    palworld_wanted_down_clear
-else
-    rm -f "$svcdir/down"
+if ! result=$(palworld_supervised start "--timeout=$startup_timeout"); then
+    palworld_notify error "Graceful restart did not confirm startup/readiness; inspect the service before retrying."
+    exit 1
 fi
-s6-svc -u "$svcdir"
-# Only wait for REST readiness when the API is actually configured. palworld-api
-# exits 2 for "not enabled / no ADMIN_PASSWORD", which waiting cannot fix — and
-# blocking for the full startup timeout would stall the caller (the memory
-# watchdog runs on a timer and would overlap its next tick).
-sudo "$api_bin" info >/dev/null 2>&1 || api_rc=$?
-if [[ "${api_rc:-0}" -eq 2 ]]; then
-  palworld_notify success "server service restarted (container); REST API not configured, so readiness was not checked."
-  echo "server service restarted; REST API not configured (skipped readiness check)."
-  /usr/local/sbin/palworld-fps mark "graceful restart completed" --category restart --details "container s6 restart; REST not configured" >/dev/null 2>&1 || true
-  exit "$apply_rc"
+echo "$result"
+if (( apply_rc == 0 )); then
+    palworld_notify success "$result"
+    /usr/local/sbin/palworld-fps mark "graceful restart completed" --category restart --details "$result" >/dev/null 2>&1 || true
 fi
-deadline=$((SECONDS + startup_timeout))
-until sudo "$api_bin" info >/dev/null 2>&1; do
-  if (( SECONDS >= deadline )); then
-    palworld_notify warning "server restart issued, but REST API not ready within ${startup_timeout}s."
-    echo "REST API not ready within ${startup_timeout}s after restart" >&2
-    exit "$apply_rc"
-  fi
-  sleep 3
-done
-palworld_notify success "server service restarted (container); REST API healthy."
-echo "server service restarted; REST API healthy."
-/usr/local/sbin/palworld-fps mark "graceful restart completed" --category restart --details "container s6 restart" >/dev/null 2>&1 || true
 exit "$apply_rc"

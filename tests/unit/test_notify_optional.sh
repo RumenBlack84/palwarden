@@ -34,9 +34,14 @@ else
   export PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/lifecycle-state"
   trap 'rm -rf "$WORK"' EXIT
   mkdir -p "$WORK/bin" "$WORK/svc/palworld-server"
-  # fake s6-svc so the container branch of graceful-stop can run
-  printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/s6-svc"
-  chmod +x "$WORK/bin/s6-svc"
+  # Model a confirmed asleep service, not merely a successful control request.
+  touch "$WORK/svc/palworld-server/down"
+  printf '#!/usr/bin/env bash\necho "false false false -1"\n' > "$WORK/bin/s6-svstat"
+  cat > "$WORK/bin/s6-svwait" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1" == -D ]]
+EOF
+  chmod +x "$WORK/bin/"*
 
   # The contract: a missing notify helper must never be the thing that breaks a
   # script. (These scripts may still fail for real reasons — e.g. the tool they

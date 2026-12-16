@@ -940,9 +940,10 @@ populate_world
 stage
 out="$(STUB_STOP_RC=3 STUB_ACTIVE_RC=3 run --restore "$NAME" --startup-timeout 5 2>&1)"
 rc=$?
-assert_eq "$rc" "0" "a stop that failed with nothing running is treated as success (output: $out)"
-assert_contains "$out" "already stopped" "the output says which case occurred"
-assert_eq "$(cat "$SAVED/SaveGames/marker.txt" 2>/dev/null)" "GOOD" "the restore proceeded past an already-stopped server"
+assert_ne "$rc" "0" "a nonzero stop cannot be promoted by an inactive probe (output: $out)"
+assert_contains "$out" "shutdown unconfirmed" "the output identifies the unconfirmed stop"
+assert_eq "$(cat "$SAVED/SaveGames/old.sav")" "PREVIOUS" "the original world is untouched despite an inactive status"
+assert_eq "$(cat "$LOGD/systemctl.log")" "" "no status probe or start follows a failed stop"
 
 reset_all
 populate_world
@@ -950,7 +951,7 @@ stage
 out="$(STUB_STOP_RC=3 STUB_ACTIVE_RC=0 run --restore "$NAME" 2>&1)"
 rc=$?
 assert_ne "$rc" "0" "a stop that failed with the server still running aborts"
-assert_contains "$out" "still active" "the abort names the running server as the reason"
+assert_contains "$out" "shutdown unconfirmed" "the abort names the unconfirmed shutdown"
 assert_eq "$(cat "$SAVED/SaveGames/old.sav")" "PREVIOUS" "the world is not replaced under a running server"
 assert_eq "$(replaced_trees)" "0" "nothing was moved aside under a running server"
 assert_eq "$(staging_trees)" "0" "no staging tree survives the aborted restore"

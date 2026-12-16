@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # Test fixture: a stand-in Palworld server binary that ALSO serves a minimal REST
-# API on :8212, so the update-apply flow's readiness checks (palworld-api info)
-# and the ss :8212 probe behave like a real server. Saves on SIGINT then exits.
+# API on :8212, including save and timed shutdown for the update-apply flow.
 import http.server, socketserver, threading, signal, sys, time, json
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -19,7 +18,16 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
     def do_POST(self):
-        self._ok({})   # save/shutdown endpoints (harmless no-ops)
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/v1/api/save":
+            print("[game] REST save", flush=True)
+            self._ok({})
+        elif self.path == "/v1/api/shutdown":
+            print(f"[game] REST shutdown wait={data['waittime']}", flush=True)
+            self._ok({})
+            threading.Timer(data["waittime"], signal.raise_signal, args=(signal.SIGINT,)).start()
+        else:
+            self.send_error(404)
     def log_message(self, *a):
         pass
 

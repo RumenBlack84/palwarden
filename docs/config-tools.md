@@ -179,7 +179,7 @@ Notes:
 
 - The default `/etc/palworld/engine.env` is a commented template and applies no changes until values are uncommented.
 - Engine.ini changes require a Palworld service restart to take effect.
-- The supervised restart sends SIGINT so the game saves on exit. Coordinate player notice separately.
+- The supervised restart normally saves and sends a timed shutdown over local REST. If REST is unavailable before shutdown is requested, it falls back to SIGINT without player notice.
 - Treat high tick-rate presets as experimental; use the FPS history/graph tooling to verify impact.
 
 

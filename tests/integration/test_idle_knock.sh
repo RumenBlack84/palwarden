@@ -129,7 +129,7 @@ run_c "$C" -v "$FAKE":/opt/palworld/server -v "$OPS_VOL":/var/lib/palwarden-ops 
 wait_svc "$C" palworld-server up 120 || fail "2: fake game did not come up"
 assert_rc 0 docker exec "$C" grep -Fxq 'KNOCK_ENABLED="true"' /var/lib/palwarden-ops/palwarden.env
 docker cp "$STUB" "$C":/stub.py >/dev/null
-docker exec -d "$C" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$C" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 # The stub must answer before evidence counts; bounded poll through the API
 # helper exactly as the sampler uses it.
 ok=0
@@ -521,7 +521,7 @@ wait_svc "$CC" palworld-server up 120 || fail "5: server did not come back after
 # The stub lived in the writable layer, which the recreate wiped; the wake
 # readiness path needs it again later, so restore it now.
 docker cp "$STUB" "$CC":/stub.py >/dev/null
-docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 after_bytes="$(docker exec "$CC" cat /var/lib/palwarden-ops/palwarden.env)"
 after_mode="$(docker exec "$CC" stat -c '%U:%G:%a' /var/lib/palwarden-ops/palwarden.env)"
 assert_eq "$after_bytes" "$before_bytes" "5: saved ops file byte-identical across force-recreate with CHANGED seeds"
@@ -555,7 +555,7 @@ co_err="$(docker compose -f "$COMPOSE" up -d 2>&1)" \
 CC="$(docker compose -f "$COMPOSE" ps -q palwarden)"
 [ -n "$CC" ] && itest_track_container "$CC"
 docker cp "$STUB" "$CC":/stub.py >/dev/null
-docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 fresh="$(docker exec "$CC" cat /var/lib/palwarden-ops/palwarden.env)"
 assert_contains "$fresh" 'IDLE_TIMEOUT="999"' "5: deleted volume re-seeds from the environment"
 assert_contains "$fresh" 'KNOCK_TOKEN="seed-must-not-override"' "5: fresh seed carries the new token"
@@ -566,7 +566,7 @@ assert_contains "$fresh" 'KNOCK_TOKEN="seed-must-not-override"' "5: fresh seed c
 # =============================================================================
 docker exec "$CC" sh -c 'sleep 5'
 docker cp "$STUB" "$CC":/stub.py >/dev/null
-docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 webui_creds "$CC"
 
 save_and_wait() { local body="$1"; local jid
