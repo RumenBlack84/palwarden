@@ -30,10 +30,12 @@
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/../lib/assert.sh"
+source "$DIR/../lib/restore-fixture.sh"
 LIB="$DIR/../../lib"
 RESTORE="$DIR/../../sbin/palworld-restore"
 
-WORK="$(mktemp -d)"
+umask 022
+WORK="$(restore_fixture_work)" || exit 1
 export PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/lifecycle-state"
 trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 

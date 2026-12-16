@@ -638,7 +638,7 @@ class WakeDaemon:
         self.socket_path = config["socket_path"]
         self.socket_dir = os.path.dirname(self.socket_path)
         # Production defaults: the service account owns the pinned directory
-        # (steam in the container, palworld on bare metal); the socket carries
+        # (steam in the image); the socket carries
         # the wake-connect group (proposed GID 10001) at 0660. Tests inject
         # fixture identities; the checks themselves stay intact.
         self.socket_dir_uid = (socket_dir_uid if socket_dir_uid is not None

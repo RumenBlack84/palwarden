@@ -1,5 +1,7 @@
 # Docker roadmap
 
+> Historical design record, not deployment instructions. See the [Docker guide](../docker/README.md) for the supported deployment.
+
 Goal: a single **all-in-one image** that runs the Palworld dedicated server
 *and* the `palwarden` tooling, so the whole stack deploys as one container.
 
@@ -77,7 +79,7 @@ external-only users.
 
 1. **Server component + embedded/external toggle** — ✅ **done** (this increment).
    All-in-one image on `cm2network/steamcmd`, non-root, mutable game volume,
-   entrypoint per runbook §12, compose profiles for the two modes. Lives in
+   entrypoint, with Compose profiles for the two modes. Lives in
    [`../docker/`](../docker/). Server runs as PID 1 via `exec` (no supervisor
    yet). Verified: image builds, mode dispatch works, tooling baked in; a full
    embedded game-download boot was not run end-to-end.

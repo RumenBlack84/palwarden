@@ -15,7 +15,7 @@ cd "$REPO" || exit 1
 # Collect first-party shell scripts (by shebang), excluding python and vendored bits.
 shell_files() {
   grep -rlE '^#!(/usr/bin/env bash|/bin/bash|/command/with-contenv bash|/usr/bin/env sh)' \
-    sbin lib install.sh docker needrestart tests 2>/dev/null | grep -vE '\.py$'
+    sbin lib docker tests 2>/dev/null | grep -vE '\.py$'
 }
 
 # Pinned so a host/CI shellcheck version difference cannot change the result.

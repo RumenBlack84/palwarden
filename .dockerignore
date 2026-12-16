@@ -2,10 +2,7 @@
 .git
 .gitignore
 docs
-systemd
-needrestart
 config
-install.sh
 README.md
 CREDITS.md
 LICENSE

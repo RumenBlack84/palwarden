@@ -853,7 +853,6 @@ sys.stdout.write(ops.render({
     "KNOCK_ENABLED": True, "KNOCK_COOLDOWN": 600,
     "KNOCK_TOKEN": "locktest-synthetic-token"}))' > "$KD/ops.env"
 env -i PATH="$KD/bin:/usr/bin:/bin" HOME="$HOME" \
-    PALWARDEN_CONTAINER=1 \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$KD/state" \
     PALWARDEN_S6_SVC_DIR="$KD/svc" \
@@ -1068,12 +1067,12 @@ echo 'down (no pid)'
 exit 1
 S6
 chmod +x "$WORK/bin/s6-svstat"
-st11e="$(env PATH="$WORK/bin:/usr/bin:/bin" PALWARDEN_CONTAINER=1 \
+st11e="$(env PATH="$WORK/bin:/usr/bin:/bin" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \
     python3 -c 'import palwarden_lifecycle as lc; print(lc.service_state())')"
 assert_eq "$st11e" "crash-backoff" "11e: down-without-wanted-down is crash-backoff, not stopped"
 touch "$WORK/svc/palworld-server/down"
-st11f="$(env PATH="$WORK/bin:/usr/bin:/bin" PALWARDEN_CONTAINER=1 \
+st11f="$(env PATH="$WORK/bin:/usr/bin:/bin" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \
     python3 -c 'import palwarden_lifecycle as lc; print(lc.service_state())')"
 assert_eq "$st11f" "stopped" "11e: down + wanted-down marker is stopped"
@@ -1082,7 +1081,7 @@ assert_eq "$st11f" "stopped" "11e: down + wanted-down marker is stopped"
 #      never starts the game. Root-gated (ack is root-only by design); the
 #      non-root harness labels it explicitly.
 if [ "$(id -u)" = "0" ]; then
-    ack_env=(env PATH="$WORK/bin:/usr/bin:/bin" PALWARDEN_CONTAINER=1
+    ack_env=(env PATH="$WORK/bin:/usr/bin:/bin"
              PALWARDEN_S6_SVC_DIR="$WORK/svc"
              PALWARDEN_SYSTEMCTL_BIN="$WORK/no-such-systemctl")
     # crash-backoff (no wanted-down marker): refuse, marker/generation intact.
@@ -1204,25 +1203,27 @@ fi
 
 # 12d (R5b). A successful wake must rotate the generation so sibling wakes
 #     fenced against the old generation die at their own fence check.
+mkdir -p "$WORK/probe-bin" "$WORK/probe-s6/palworld-server"
+cat > "$WORK/probe-bin/s6-svstat" <<'STUB'
+#!/bin/sh
+if [ -f "$1/down" ]; then
+    echo 'down: status 0, 1 seconds'
+    exit 1
+fi
+echo 'up (pid 4242 pgid 4242) 1 seconds'
+STUB
 cat > "$WORK/systemctl-wake" <<STUB
 #!/bin/sh
-# start flips the unit to active so start_if_down's confirmation loop
-# (service_state must report running) can succeed.
-FLAG="$WORK/up12d.flag"
-case "\$1" in
-    is-active)  if [ -f "\$FLAG" ]; then echo active; exit 0;
-                else echo inactive; exit 3; fi ;;
-    is-enabled) echo disabled; exit 1 ;;
-    start)      touch "\$FLAG"; echo ok; exit 0 ;;
-    *) exit 2 ;;
-esac
+[ "\$1" = start ] || exit 2
+rm -f "$WORK/probe-s6/palworld-server/down"
 STUB
-chmod +x "$WORK/systemctl-wake"
-rm -f "$WORK/up12d.flag"
+chmod +x "$WORK/probe-bin/s6-svstat" "$WORK/systemctl-wake"
+touch "$WORK/probe-s6/palworld-server/down"
 # REST unconfigured (exit 2) -> readiness UNVERIFIED, status still started.
 printf '#!/bin/sh\nexit 2\n' > "$WORK/palworld-api-12d"
 chmod +x "$WORK/palworld-api-12d"
-out="$(env PATH="$WORK/bin:/usr/bin:/bin" \
+out="$(env PATH="$WORK/probe-bin:/usr/bin:/bin" \
+    PALWARDEN_S6_SVC_DIR="$WORK/probe-s6" \
     PALWARDEN_SYSTEMCTL_BIN="$WORK/systemctl-wake" \
     PALWORLD_API_BIN="$WORK/palworld-api-12d" \
     PALWARDEN_WAKE_READY_TIMEOUT_S=0 \
@@ -1336,19 +1337,18 @@ wait "$HOLDER13B_PID" 2>/dev/null || true
 
 # 13c (R9). A starter failure must post exactly ONE truthful wake failure
 #     notification (spec §6.3) — the early returns used to be silent.
-cat > "$WORK/systemctl-13c" <<STUB
+cat > "$WORK/systemctl-13c" <<'STUB'
 #!/bin/sh
-case "\$1" in
-    is-active)  echo inactive; exit 3 ;;
-    is-enabled) echo disabled; exit 1 ;;
-    start)      echo "boom" >&2; exit 1 ;;
-    *) exit 2 ;;
-esac
+[ "$1" = start ] || exit 2
+echo boom >&2
+exit 1
 STUB
 chmod +x "$WORK/systemctl-13c"
 printf '#!/bin/sh\nexit 2\n' > "$WORK/palworld-api-13c"
 chmod +x "$WORK/palworld-api-13c"
-out="$(env PYTHONPATH="$LIB" \
+touch "$WORK/probe-s6/palworld-server/down"
+out="$(env PATH="$WORK/probe-bin:/usr/bin:/bin" PYTHONPATH="$LIB" \
+    PALWARDEN_S6_SVC_DIR="$WORK/probe-s6" \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/r9c.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/r9c-state" \
     PALWARDEN_SYSTEMCTL_BIN="$WORK/systemctl-13c" \
@@ -1370,22 +1370,16 @@ assert_contains "$out" "PASS" "13c (R9): starter failure posts exactly one failu
 
 # 13d (R9). Start accepted but the service never reaches running within the
 #     bound: also exactly one truthful failure post.
-rm -f "$WORK/up13d.flag"
-cat > "$WORK/systemctl-13d" <<STUB
+cat > "$WORK/systemctl-13d" <<'STUB'
 #!/bin/sh
-# start ACCEPTS (exit 0) but the unit never reaches active: exercises the
-# "start issued but the service is not running" bound.
-case "\$1" in
-    is-active)  echo inactive; exit 3 ;;
-    is-enabled) echo disabled; exit 1 ;;
-    start)      exit 0 ;;
-    *) exit 2 ;;
-esac
+[ "$1" = start ]
 STUB
 chmod +x "$WORK/systemctl-13d"
 printf '#!/bin/sh\nexit 2\n' > "$WORK/palworld-api-13d"
 chmod +x "$WORK/palworld-api-13d"
-out="$(env PYTHONPATH="$LIB" \
+touch "$WORK/probe-s6/palworld-server/down"
+out="$(env PATH="$WORK/probe-bin:/usr/bin:/bin" PYTHONPATH="$LIB" \
+    PALWARDEN_S6_SVC_DIR="$WORK/probe-s6" \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/r9d.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/r9d-state" \
     PALWARDEN_SYSTEMCTL_BIN="$WORK/systemctl-13d" \
@@ -1409,16 +1403,14 @@ assert_contains "$out" "PASS" "13d (R9): never-running wake posts exactly one fa
 
 # 13e (R9). Quiet no-ops stay silent: already-running returns without any
 #     Discord post (spec §6.3).
-cat > "$WORK/systemctl-13e" <<STUB
+cat > "$WORK/systemctl-13e" <<'STUB'
 #!/bin/sh
-case "\$1" in
-    is-active)  echo active; exit 0 ;;
-    is-enabled) echo enabled; exit 0 ;;
-    *) exit 2 ;;
-esac
+exit 2
 STUB
 chmod +x "$WORK/systemctl-13e"
-out="$(env PYTHONPATH="$LIB" \
+rm -f "$WORK/probe-s6/palworld-server/down"
+out="$(env PATH="$WORK/probe-bin:/usr/bin:/bin" PYTHONPATH="$LIB" \
+    PALWARDEN_S6_SVC_DIR="$WORK/probe-s6" \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/r9e.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/r9e-state" \
     PALWARDEN_SYSTEMCTL_BIN="$WORK/systemctl-13e" \

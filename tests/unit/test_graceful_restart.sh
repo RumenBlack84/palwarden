@@ -10,9 +10,7 @@
 # And a failed apply must never leave the server down: start anyway, exit
 # nonzero so the watching caller sees it.
 #
-# Container branch only: it is the one an s6 stub can drive hermetically, and
-# both branches share the same run_applies helper at the same point in the
-# stop → apply → start sequence.
+# Drive the s6 stop → apply → start sequence with a fixture supervisor.
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/../lib/assert.sh"
@@ -21,7 +19,7 @@ TOOL="$DIR/../../sbin/palworld-graceful-restart"
 WORK="$(mktemp -d)"
 export PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/lifecycle-state"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/bin"
+mkdir -p "$WORK/bin" "$WORK/svc/palworld-server"
 LOG="$WORK/order.log"
 
 # s6-svc: record down/up transitions. sudo: strip and exec (the script wraps
@@ -56,8 +54,8 @@ EOF
 chmod +x "$WORK/bin/"*
 
 restart() {  # restart <extra flags...>
-  PATH="$WORK/bin:$PATH" PALWARDEN_CONTAINER=1 \
-  PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
+  PATH="$WORK/bin:$PATH" \
+  PALWARDEN_S6_SVC_DIR="$WORK/svc" PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
   PALWORLD_API_BIN="$WORK/bin/palworld-api" \
   PALWORLD_APPLY_BIN="${APPLY_BIN_OVERRIDE:-$WORK/bin/apply-ok}" \
   PALWARDEN_ENGINE_CONFIG_BIN="$WORK/bin/engine-ok" \
@@ -96,5 +94,15 @@ assert_contains "$out" "config apply failed" "the failure is named in the output
 # --- an unknown flag is refused, not silently swallowed ---------------------
 out="$(restart --apply-everything)" ; rc=$?
 assert_eq "$rc" "64" "unknown flag exits 64"
+
+# Refuse unavailable/remote supervision before any service mutation or apply.
+: > "$LOG"
+out="$(PALWARDEN_MODE=external restart --apply-config)"; rc=$?
+assert_eq "$rc" "1" "external mode refuses local restart"
+assert_eq "$(<"$LOG")" "" "external mode did not stop, apply, or start"
+[[ -d "$WORK/svc/palworld-server" ]] && mv "$WORK/svc/palworld-server" "$WORK/hidden-svc"
+out="$(restart --apply-config)"; rc=$?
+assert_eq "$rc" "1" "missing s6 service refuses local restart"
+assert_eq "$(<"$LOG")" "" "missing s6 service did not stop, apply, or start"
 
 assert_report

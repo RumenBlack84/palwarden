@@ -1,9 +1,10 @@
 # Tool reference
 
-Every command, library, and unit in `palwarden`, grouped by function. Installed
-paths are shown; in the repo they live under `sbin/`, `lib/`, `bin/`, and
-`systemd/`. All admin commands generally require `sudo` (they read secret env
-files, talk to the REST API, and touch `palworld`-owned files).
+Commands and libraries in `palwarden`, grouped by function. Paths refer to
+files **inside the image**. From the owning Compose project, run commands as
+`docker compose exec palwarden <command> [args]` (embedded), or use the
+configured external service for telemetry commands. Admin commands need the
+container's root identity; game and UI processes run unprivileged.
 
 - [Lifecycle](#lifecycle)
 - [REST API helpers](#rest-api-helpers)
@@ -14,7 +15,6 @@ files, talk to the REST API, and touch `palworld`-owned files).
 - [Status](#status)
 - [Libraries](#libraries)
 - [Config parser](#palworld-config-parser)
-- [systemd units & timers](#systemd-units--timers)
 - [Test tiers](#test-tiers)
 
 ---
@@ -26,7 +26,7 @@ cooperative lock, `/run/palworld-lifecycle.lock` (test override
 `PALWARDEN_LIFECYCLE_LOCK`), held across the whole transaction — including the
 window where the server is stopped for a config apply. Graceful stop/restart,
 update, restore, the idle stop, every wake path and the container's
-`systemctl` shim take it; raw `s6-svc`, external signals and bare-metal root
+`systemctl` shim take it; raw `s6-svc`, external signals and direct root
 commands do not, and are documented bypasses rather than supported procedures
 ([runbook §17](palworld-service-runbook.md#17-idle-shutdown-and-knock-wake)).
 Shell and Python share the same inode and flock protocol
@@ -36,19 +36,17 @@ instead of re-locking.
 ### `palworld-graceful-stop`
 `/usr/local/sbin/palworld-graceful-stop [--wait SECONDS] [--message TEXT]`
 
-Saves the world (REST API), issues a timed API shutdown with a player notice
-(default 300s), then waits for `palworld.service` to go inactive. No-ops if the
-service isn't active. Notifies on completion/timeout.
+Stops the embedded s6 service with SIGINT (the game saves on exit), waits for
+it to stop, and leaves it wanted-down. `--wait` and `--message` are accepted for
+compatibility but do not delay the stop or send in-game notice.
 
 ### `palworld-graceful-restart`
-`/usr/local/sbin/palworld-graceful-restart [--wait S] [--empty-wait S] [--message T] [--empty-message T] [--startup-timeout S] [--apply-config] [--apply-engine]`
+`/usr/local/sbin/palworld-graceful-restart [--startup-timeout S] [--apply-config] [--apply-engine]`
 
-The preferred way to restart once the REST API is live. Checks current player
-count via the API and picks a short `--empty-wait` (default 15s) when the server
-is empty, otherwise the full `--wait` (300s). Runs `graceful-stop`, starts the
-service, waits for systemd `active`, then waits for REST API readiness before
-declaring success. Records `graceful restart requested` / `completed` event
-markers. **Prefer this over `systemctl restart palworld.service`.**
+Stops and starts the embedded s6 service. When REST is configured it polls for
+readiness and warns if the API does not answer by the deadline; when REST is
+unconfigured it explicitly skips that check. It records lifecycle events.
+Legacy notice options are accepted but are not used for the s6 stop.
 
 `--apply-config` / `--apply-engine` run `palworld-config-apply-env` /
 `palworld-engine-config apply` in the window where the server is fully stopped
@@ -63,8 +61,8 @@ caller sees the apply failed.
 
 Compares the local Steam buildid against the public branch before doing anything.
 - default: exits 0 and does nothing if up to date; if an update exists, posts a
-  Discord notice, graceful-stops with player warning, runs SteamCMD
-  `app_update 2394010 validate`, restarts if it was running, and reports
+  Discord notice, stops the embedded service, runs SteamCMD
+  `app_update 2394010` (adding `validate` only when requested), restarts if it was running, and reports
   completion. Safe to run on a timer.
 - `--check`: exit 0 if current, exit 10 if an update is available; never touches
   the server.
@@ -84,8 +82,7 @@ success/failure with the archive size.
 
 Owns the *collection* of world-save archives, where `palworld-backup` makes one and
 `palworld-restore` turns one back into a world. Runs as **root** — the backups
-directory is root-owned — from `palworld-backup-auto.timer`, the container's
-`backup-auto` service, or `palwarden-jobd`'s `backup_delete` action.
+directory is root-owned — from the `backup-auto` s6 service, or `palwarden-jobd`'s `backup_delete` action.
 
 - `--if-due`: create a backup if `BACKUP_INTERVAL_HOURS` has elapsed since the
   newest archive (by mtime, so an imported archive counts as "just written"). No
@@ -100,8 +97,7 @@ directory is root-owned — from `palworld-backup-auto.timer`, the container's
   out to this rather than parsing the file again, so the panel always shows what
   the tick will actually do.
 
-`--if-due --prune` **compose, in that order**, and that is the exact argv both
-platform services run: retention is applied to the collection *including* the
+`--if-due --prune` **compose, in that order**, and that is the exact argv `backup-auto` runs: retention is applied to the collection *including* the
 archive just created, so the new one counts toward `BACKUP_KEEP_MIN` and an expired
 one ages out in the same tick. Pruning happens even when the create failed — a full
 volume is the likeliest cause, and retention is what frees space for the next
@@ -109,20 +105,15 @@ attempt. `--delete` and `--show-schedule` combine with nothing.
 
 The schedule lives in a **file** (`PALWORLD_BACKUP_SCHEDULE`), not in a unit, and
 the services fire on a short fixed tick that asks this tool whether anything is
-due. That is what lets one implementation serve systemd and s6, lets the interval
-be changed from the browser with nothing to reload, and lets a host that was
+due. That lets the interval be changed from the browser with nothing to reload, and lets a host that was
 powered off back up on the first tick after boot instead of missing a window. A bad
 value in that file is therefore **never fatal**: it warns on stderr and falls back
 to that key's default (the default, not the nearest bound —
 `BACKUP_RETENTION_DAYS=3560` where `356` was meant gives 14 days and a warning, not
 a silently accepted decade).
 
-The default is `/etc/palworld/backup.env`, which is where it stays on bare metal;
-**the container points the variable at `/var/lib/palworld/backup.env`** (its state
-volume) instead, because `/etc/palworld` there is rendered into the writable layer,
-so a `docker compose up` reverted a schedule the operator had saved and the next
-prune then applied the reverted retention. See
-[`../docker/README.md`](../docker/README.md).
+The image uses `/var/lib/palworld/backup.env` on the state volume so schedule
+changes survive recreation. See the [Docker guide](../docker/README.md).
 
 ### `palworld-restore`
 `/usr/local/sbin/palworld-restore {--import ARCHIVE | --restore ARCHIVE [--wait S] [--startup-timeout S]}`
@@ -194,7 +185,7 @@ or `Config/` — see [`palwarden_archive`](#libraries).
   `docker/compose.yaml`, a bind mount in `docker/compose.live.yaml`) and
   `rename(2)` on a mount point is `EBUSY`, so renaming the directory — which is
   what this used to do — could not succeed in any container. Moving the entries
-  works for a mount point and an ordinary directory alike, so bare metal and every
+  works for a mount point and an ordinary directory alike, so every
   container share one code path; where the two directories are under different
   *mounts* (which is exactly the mount-point case) each move falls back to a copy on
   `EXDEV`, as `shutil.move` does.
@@ -205,7 +196,7 @@ or `Config/` — see [`palwarden_archive`](#libraries).
   — while the restored world is copied *into* the `Saved` volume, so a
   containerised restore holds a full extracted copy and a full replaced copy on the
   server volume at the same time, plus one world's worth on the Saved volume.
-  Bare metal renames instead and needs none of it. `ENOSPC` is consequently the
+  Ordinary directories can be renamed in place. `ENOSPC` is consequently the
   most likely way a swap fails, and a swap that fails partway is the mixed-tree
   state below, so each cross-mount move is preceded by a `statvfs` check of the
   destination against everything that phase still has to move (plus
@@ -249,7 +240,7 @@ import, restore — is
 
 ### Backup-family environment overrides
 
-Defaults are the installed bare-metal paths; the container overrides the ones it
+The table lists command-level defaults; the image overrides the ones it
 needs in `docker/compose.yaml` and `docker/entrypoint.sh`. All are read by `palworld-backup`,
 `palworld-backups`, `palworld-restore`, `palwarden-webui` or
 [`palwarden_archive`](#libraries) — one variable moves every tool that touches the
@@ -268,7 +259,7 @@ same directory.
 | `PALWARDEN_RESTORE_MAX_BYTES` | 8 GiB | Ceiling on the compressed size copied into the scratch dir. |
 | `PALWARDEN_RESTORE_STARTUP_TIMEOUT` | 180 | Readiness bound after the restart, when `--startup-timeout` is not given. |
 | `PALWARDEN_RESTORE_POLL_SECONDS` | 3 | Readiness poll interval. |
-| `PALWARDEN_MODE` | *(unset)* | `embedded` / `external`, set by the compose stack. Unset on bare metal. `--restore` refuses in `external`. |
+| `PALWARDEN_MODE` | *(unset)* | `embedded` / `external`, set by the compose stack. `--restore` refuses in `external`. |
 
 A malformed or non-positive value for any of the byte/second limits is **ignored
 with the default used**, never treated as "no limit" or as zero
@@ -276,7 +267,7 @@ with the default used**, never treated as "no limit" or as zero
 
 `PALWARDEN_SBIN_DIR`, `PALWARDEN_SYSTEMCTL_BIN`, `PALWARDEN_JOBD_BIN`,
 `PALWARDEN_PARSER_BIN`, `PALWARDEN_WEBUI_ENV` and `PALWARDEN_WEBUI_ROOT` exist so
-the suites can point a tool at stubs and so packaging can relocate it; they are
+the suites can point a tool at stubs; they are
 **not operator knobs** and are not documented per-tool.
 
 ### `palworld-knock`
@@ -395,8 +386,7 @@ a LAN address); Basic auth, the token, and the `Sec-Fetch-Site` check still
 apply, and unlisted (including DNS-rebound) names are still refused. **Every path requires
 HTTP Basic auth**, including the vendored editor, using credentials in
 `/etc/palworld/webui.env` (`--init-credentials` generates them once, as root, and
-never overwrites an existing file; `install.sh` and the container entrypoint call
-it for you). With no arguments it prints help and exits — the service uses
+never overwrites an existing file; the entrypoint calls it for you). With no arguments it prints help and exits — the service uses
 `--serve`.
 
 Read endpoints (Basic auth is enough): `/api/health`, `/api/fps`, `/api/events`,
@@ -557,8 +547,7 @@ world is the least reversible thing here.
 
 The four backup-family actions (`backup`, `backup_import`, `backup_restore`,
 `backup_delete`) additionally take **`/run/palworld-backups.lock`** — the same lock
-the scheduled tick holds (`palworld-backup-auto.service` on bare metal, the
-`backup-auto` s6 service in the container). The jobd lock alone only makes the
+the `backup-auto` s6 service holds. The jobd lock alone only makes the
 *worker* single, which says nothing about the timer. This side **waits** for the
 lock (`PALWARDEN_BACKUP_LOCK_WAIT`, default 1800s, then the job fails saying so)
 while the tick takes it with `-n` and skips: a missed tick is recovered by the next
@@ -566,8 +555,7 @@ one, an action the operator is watching must not be dropped. If the lock file
 cannot be opened at all the action still runs, unserialised, with a warning on the
 service log — a lock must never be the thing that stops backups.
 
-Platform wiring: `palwarden-jobd.service` on bare metal, the `jobd` s6 service in
-the container (both run it as root; see
+The `jobd` s6 service runs it as root (see
 [`../docker/README.md`](../docker/README.md)).
 
 ---
@@ -577,7 +565,7 @@ the container (both run it as root; see
 Two programs exist only for the optional Discord `/wake` feature (overlay
 `docker/compose.discord.yaml`; full operator guide:
 [`discord-bot-setup.md`](discord-bot-setup.md)). Neither runs unless the
-feature is opted in, and neither exists on bare metal.
+feature is opted in.
 
 ### `palwarden-waked`
 `/usr/local/sbin/palwarden-waked` (inside the container; s6 service `wake-api`)
@@ -635,7 +623,7 @@ Graphs require `matplotlib`; text output does not.
 Read-only daily rollup: service state, API/live players, all FPS windows, player
 avg/max, Engine.ini profile + drift, latest backup/snapshot, Steam buildid, disk
 usage, and recent markers. `discord` attaches the FPS/player graph. Drives the
-09:00 ET `palworld-fps-daily-report.timer`. **Never mutates state.**
+`daily-report` s6 service (default 09:00). **Never mutates state.**
 
 ### `palworld-player-stats`
 `/usr/local/sbin/palworld-player-stats <subcommand>` — Python 3, owns
@@ -649,7 +637,7 @@ relics, notes. Spec:
 
 | Subcommand | Purpose |
 |------------|---------|
-| `refresh [--snapshot FILE]` | Re-parse players whose `.sav` mtime changed (ns precision) and rewrite the snapshot atomically; unchanged players cost a `stat()`. Reads **copies**, never live files, retrying once on a torn read — a still-torn file degrades to `unreadable` and keeps its previous good stats. Always exits 0: no/multiple world dirs and a missing codec are snapshot `status`/`degraded_reason`, not failures. Driven every 60s by `palworld-player-stats.timer` / the `player-stats` s6 service. |
+| `refresh [--snapshot FILE]` | Re-parse players whose `.sav` mtime changed (ns precision) and rewrite the snapshot atomically; unchanged players cost a `stat()`. Reads **copies**, never live files, retrying once on a torn read — a still-torn file degrades to `unreadable` and keeps its previous good stats. Always exits 0: no/multiple world dirs and a missing codec are snapshot `status`/`degraded_reason`, not failures. Driven every 60s by the `player-stats` s6 service. |
 | `show [--json]` | Print the snapshot. Never touches the save codec, so it works (reporting the degraded state) even without pyooz. `GET /api/player-stats` shells out to this. |
 | `dump FILE.sav` | Introspect one save: RecordData keys and shapes, plus parse errors. The tool that pins property names when a game update shifts the format. |
 
@@ -660,9 +648,7 @@ retained for the future Discord milestone diffing, backlog item 10).
 **Optional dependency:** the game compresses saves with Oodle (`PlM` magic)
 since ~0.6; decompression needs **pyooz** (GPL-3.0-or-later, see
 `CREDITS.md`). The Docker image installs it when built with
-`WITH_PLAYER_STATS=true` (the default). On bare metal:
-`pip install pyooz` (Debian/Ubuntu: `pip install --break-system-packages pyooz`,
-or use a venv and point the timer's ExecStart at its python). Without it the
+`WITH_PLAYER_STATS=true` (the default). Without it the
 tool still runs and the Players page shows
 `Save-derived stats unavailable: … pyooz is not installed …`. The parser
 degrades per-field on unknown properties instead of crashing, so a game
@@ -701,7 +687,7 @@ depends on where it runs:
   (`/proc/meminfo` reports the host's RAM inside a container, so judging against
   the host made the watchdog useless: a server filling a 512 MiB limit is ~1.5% of
   a 32 GiB host and would never trigger.)
-- **Bare metal / no limit** — host RAM used%, plus the unit's own cgroup, so a
+- **Container without a memory limit** — host RAM used%, plus the unit's own cgroup, so a
   leaking server is caught before it drags the box down.
 
 Over the threshold (default 85%) it warns to Discord and triggers a
@@ -726,17 +712,9 @@ the previous sample and records an event marker when they changed — classified
 outages and recoveries. `summary` reports the counts and recent events, and feeds
 the daily health report.
 
-Why observe rather than ask: systemd's `NRestarts` resets with the unit and s6
-keeps no counter at all, so this is the only restart count that means the same
-thing on both platforms. Markers land in the telemetry DB, so restarts appear on
+s6 does not keep a cumulative restart count, so changes are inferred from
+sampled state and PID. Markers land in the telemetry DB, so restarts appear on
 the FPS graphs next to config applies and updates. Timer/service: every 60s.
-
-### `palworld-launch-watch` *(dated / inert)*
-`/usr/local/sbin/palworld-launch-watch`
-
-One-off high-frequency watcher for the Palworld 1.0 launch (2026-07-10). Runs the
-update check each minute until v1.0 is detected, then disables its own timer. Do
-not enable on a fresh install; kept for history.
 
 ---
 
@@ -747,7 +725,7 @@ not enable on a fresh install; kept for history.
 
 Human-readable one-shot dashboard: service/PID/memory, host memory, listening
 ports (8211/8212/27015/8088), REST API health + server info, local Steam
-buildid, join info (password shown as `[set]`), Palworld timers, and a log tail.
+buildid, join info (password shown as `[set]`), supervisor information, and a log tail.
 
 ---
 
@@ -831,27 +809,12 @@ hand or via the web UI.
 
 ---
 
-## systemd units & timers
+## Supervised services
 
-Installed to `/etc/systemd/system`. Enable only what you need.
-
-| Unit | Type | Schedule | Runs |
-|------|------|----------|------|
-| `palworld.service` | service | — | The dedicated server (`PalServer.sh`). |
-| `palworld-config-webui.service` | service | — | `palwarden-webui --serve` on `127.0.0.1:8088`: the dashboard, the config editors and the JSON API, unprivileged (hardened: `ProtectSystem=strict`, etc.). |
-| `palwarden-jobd.service` | service | — | Root worker that executes the jobs the web UI queues. Lightly sandboxed — `ProtectSystem=true` only, since it must keep writing `/etc/palworld`, the game config under `/opt/palworld` and `/var/lib/palworld`; enable it alongside `palworld-config-webui.service` or queued jobs never run. |
-| `palworld-fps-sample.timer` | timer | every 15s (after boot+1m) | `palworld-fps sample --retention-days 7` under a lock. |
-| `palworld-fps-daily-report.timer` | timer | 09:00 daily | `palworld-health-report discord --window 24h`. |
-| `palworld-update-check.timer` | timer | every 30m | `palworld-update` under a lock. |
-| `palworld-memory-watch.timer` | timer | every 5m | `palworld-memory-watch --threshold 85 --wait 300`. |
-| `palworld-public-info-watch.timer` | timer | every 10m | `palworld-public-info-watch`. |
-| `palworld-service-events.timer` | timer | every 1m | `palworld-service-events sample` — detects restarts/outages. |
-| `palworld-backup-auto.timer` | timer | every 15m | `palworld-backups --if-due --prune` under a lock, as **root**. The tick is fixed; the *schedule* is `/etc/palworld/backup.env` (editable from the Backups page), so changing how often you back up needs no `daemon-reload`. Hardened like `palwarden-jobd.service` — `ProtectSystem=true` only, because it must write `/opt/palworld/backups`. |
-| `palworld-player-stats.timer` | timer | every 1m (after boot+2m) | `palworld-player-stats refresh` under a lock, as **palworld** (reads saves, writes only `/var/lib/palworld`). Idle passes are `stat()` calls; the snapshot tracks every autosave within a minute. |
-| `palworld-1dot0-watch.timer` | timer | every 1m *(dated)* | `palworld-launch-watch`. Inert; do not enable. |
-
-Each `*.timer` has a matching one-shot `*.service`. After changing any unit:
-`sudo systemctl daemon-reload`.
+See the [Docker process model](../docker/README.md#process-model) for which s6
+services start in each mode. Inspect a live service with
+`docker compose exec palwarden s6-svstat /run/service/<name>` and view container
+logs with `docker compose logs palwarden`.
 
 ---
 

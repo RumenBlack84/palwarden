@@ -5,7 +5,7 @@
 # palwarden-run-daily <HH:MM> <label> <command> [args...]
 #
 # Run the command once per day at the given time (UTC), sleeping until then.
-# Replaces the systemd OnCalendar daily timer. Command failures are logged, not
+# Command failures are logged, not
 # fatal. Launched by an s6 service.
 set -u
 

@@ -12,6 +12,14 @@ RUN_INTEGRATION=1 ./tests/run.sh
 CI (`.github/workflows/ci.yml`) runs `lint.sh`, the unit tests, and the
 integration tests as separate jobs on every push / PR.
 
+The restore unit suites check real filesystem permissions. If your normal
+`TMPDIR` has a group-writable or otherwise untrusted ancestor, set
+`PALWARDEN_RESTORE_TEST_TMPDIR` to an existing private scratch directory with
+trusted ancestors. Creating a private child under an untrusted path is not
+enough. For full ownership coverage, run `test_restore_apply.sh` as an
+unprivileged account with a named, mapped secondary group; the suite reports
+that check as skipped when no such group exists.
+
 ## Layout
 
 - `lib/assert.sh` — minimal assertion helpers (no external deps).

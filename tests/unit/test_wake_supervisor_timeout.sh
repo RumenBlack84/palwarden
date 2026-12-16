@@ -528,7 +528,6 @@ wake_env() { # env prefix; extra KEY=VAL args prepend
   env -i PATH="$WORK/bin:/usr/bin:/bin" TMPDIR="$WORK/tmp" \
     PYTHONPYCACHEPREFIX="$WORK/pycache" \
     PYTHONPATH="$WORK/inject:$STAGE/lib" \
-    PALWARDEN_CONTAINER=1 \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/state" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \

@@ -4,11 +4,8 @@ An **all-in-one image** for Palworld: one artifact that can either **run the
 dedicated server itself** (self-contained) or **manage/monitor an existing
 server** elsewhere. Which role it plays is chosen at runtime, not at build time.
 
-Everything the bare-metal VM did now runs in the container: the server itself,
-the config web UI, FPS/player telemetry, a memory watchdog, a daily Discord
-report, and (opt-in) Steam auto-update plus a public join-info watcher. Verified
-against a real server — see [`../tests/`](../tests/) for the suites and
-[`../docs/docker-roadmap.md`](../docs/docker-roadmap.md) for how it got here.
+This is the supported deployment. See [the test tiers](../docs/tools.md#test-tiers)
+for unit, container, and real-game coverage.
 
 ## Process model
 
@@ -41,15 +38,14 @@ lifecycle. See [Discord `/wake` sidecar](#discord-wake-sidecar-optional).
 `backup-auto` is enabled on every embedded boot and is **not** gated on a
 `BACKUP_*` variable: whether a backup actually happens is decided per tick by
 `palworld-backups`, from **`/var/lib/palworld/backup.env`** (the `palwarden-state`
-volume — the bare-metal default is `/etc/palworld/backup.env`, which is not
-persisted here). That is what lets the Backups
+volume). That is what lets the Backups
 page switch scheduled backups off and on with nothing to restart. It runs as root
 because `/opt/palworld/backups` is root-owned and the tool reads the whole world
 tree. `BACKUP_TICK_SECONDS` (default 900) is the tick, not the backup interval.
 
 The server binary is supervised directly, with the service's **`down-signal` set
 to SIGINT** — so stop/restart (and container shutdown) tell Palworld to save its
-world, matching the VM's `KillSignal=SIGINT`. A container-native
+world. A container-native
 `palworld-graceful-restart` brings the service down (SIGINT save) and back up.
 
 ### Graceful shutdown (saves the world)
@@ -110,10 +106,10 @@ docker compose exec palwarden s6-svc -r /run/service/jobd   # restart it
 docker compose logs palwarden                               # its stderr lands here
 ```
 
-### Host-ism shims
+### In-container command adapters
 
-The tooling was written for a systemd host. Two shims (installed only in the
-image, ahead of any real binary on PATH) let the scripts run unchanged:
+The image installs two adapters ahead of system utilities on PATH. They do not
+require or communicate with a host service manager:
 
 - **`systemctl`** → s6/cgroup: `is-active`, `is-enabled`, `MemoryCurrent`/
   `MainPID`, `start`/`stop`/`restart` map to `s6-svc`/`s6-svstat`.
@@ -344,8 +340,7 @@ the schedule form, so re-rendering it on every start would revert their change �
 and the file is on the `palwarden-state` volume rather than in `/etc/palworld`
 (which is *not* persisted here) for exactly that reason: on the writable layer, a
 recreate reverted the saved schedule and the next prune then ran with the reverted
-retention. `PALWORLD_BACKUP_SCHEDULE` names the path; the bare-metal default is
-`/etc/palworld/backup.env`, which is genuinely persistent on a real host.
+retention. `PALWORLD_BACKUP_SCHEDULE` names the path.
 `BACKUP_TICK_SECONDS` is read from the environment on every start because it is
 this container's tick, not part of the schedule.
 
@@ -440,6 +435,6 @@ feature's rollback.
 - Base `cm2network/steamcmd`; supervisor `s6-overlay` v3; services in
   [`s6-rc.d/`](s6-rc.d/) selected at runtime via the s6 `user` bundle.
 - Periodic jobs use [`palwarden-run-periodic`](palwarden-run-periodic) (a small
-  run-sleep loop) in place of systemd timers.
+  run-sleep loop).
 - The sampler reaches the API via `palworld-api`, which now honors
-  `REST_API_HOST` (defaults to localhost, so bare-metal behavior is unchanged).
+  `REST_API_HOST` (defaults to localhost).

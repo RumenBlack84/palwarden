@@ -413,7 +413,6 @@ make_ops "synthetic-token-DO-NOT-LEAK"
 wake_env() { # env prefix; extra KEY=VAL args prepend
   env -i PATH="$WORK/bin:/usr/bin:/bin" HOME="$HOME" \
     PYTHONPATH="$WORK/inject:$ROOT/lib" \
-    PALWARDEN_CONTAINER=1 \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/state" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \

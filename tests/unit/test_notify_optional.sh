@@ -33,7 +33,7 @@ else
   WORK="$(mktemp -d)"
   export PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/lifecycle-state"
   trap 'rm -rf "$WORK"' EXIT
-  mkdir -p "$WORK/bin"
+  mkdir -p "$WORK/bin" "$WORK/svc/palworld-server"
   # fake s6-svc so the container branch of graceful-stop can run
   printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/s6-svc"
   chmod +x "$WORK/bin/s6-svc"
@@ -56,8 +56,8 @@ else
 
   # graceful-stop's container path has no other missing dependency, so it must
   # complete successfully with no notify helper at all.
-  out="$(env PATH="$WORK/bin:$PATH" PALWARDEN_CONTAINER=1 \
-         PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
+  out="$(env PATH="$WORK/bin:$PATH" \
+         PALWARDEN_S6_SVC_DIR="$WORK/svc" PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
          bash "$REPO/sbin/palworld-graceful-stop" 2>&1)"; rc=$?
   assert_eq "$rc" "0" "graceful-stop (container) succeeds without the notify helper"
   assert_not_contains "$out" "palworld_notify" "graceful-stop: notify never surfaces as an error"

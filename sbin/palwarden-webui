@@ -50,7 +50,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-# Mirror palwarden-jobd: prepend the bare-metal lib dir and the repo's lib/ so
+# Mirror palwarden-jobd: prepend the installed lib dir and the repo's lib/ so
 # `palwarden_jobs` resolves in both installed and dev-checkout layouts. Both
 # sides of the queue must use the *same* on-disk format implementation.
 sys.path.insert(0, "/usr/local/lib")

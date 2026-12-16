@@ -13,7 +13,7 @@
 # BACKUP_TICK_SECONDS is the tick, not the backup interval. The schedule itself
 # (BACKUP_ENABLED / BACKUP_INTERVAL_HOURS / BACKUP_RETENTION_DAYS /
 # BACKUP_KEEP_MIN) lives in the file PALWORLD_BACKUP_SCHEDULE names — on the
-# palwarden-state volume in the container, /etc/palworld/backup.env on bare metal;
+# palwarden-state volume;
 # with-contenv above is what carries the variable in — and palworld-backups decides
 # on each tick whether anything is due. That is what lets the panel change the
 # schedule with nothing to restart, and it is why this service stays enabled even
@@ -25,8 +25,7 @@
 # archive counts toward BACKUP_KEEP_MIN and an expired one ages out in the same
 # tick. palworld-backups composes these two flags deliberately; do not split them.
 #
-# flock, exactly as palworld-backup-auto.service does on bare metal, and on the
-# same path. It serialises the tick against (a) the previous tick, still tarring a
+# The shared flock serialises the tick against (a) the previous tick, still tarring a
 # large world, and (b) the panel's own backup / backup_import / backup_restore /
 # backup_delete actions, which palwarden-jobd runs holding this same lock. Without
 # it the two schedulers were independent on both platforms: two backups started in

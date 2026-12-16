@@ -12,6 +12,13 @@ release pipeline; this file is the curated, in-repo history.
 
 ## [Unreleased]
 
+### Removed
+
+- **Breaking:** Docker Compose is the only supported Palwarden deployment.
+  Removed the native installer, units, hooks, and distro packages. Operators
+  upgrading a native install should read the [legacy cutover procedure](docs/palworld-service-runbook.md#18-migrating-a-bare-metal-server-to-the-container-cutover-procedure)
+  before stopping or removing any part of the existing deployment.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added

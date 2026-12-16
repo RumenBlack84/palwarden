@@ -71,8 +71,7 @@ def collect_service() -> dict[str, str]:
 def collect_service_events(window: str = "24h") -> dict[str, Any]:
     """Restarts/outages we detected ourselves.
 
-    systemd's NRestarts resets with the unit and s6 has no counter, so this is the
-    only restart count that is meaningful on both platforms.
+    s6 keeps no cumulative restart counter; this reads the recorded observations.
     """
     proc = run([SERVICE_EVENTS, "summary", "--since", window, "--json"], timeout=20)
     if proc.returncode != 0:

@@ -4,17 +4,11 @@ Guidance for AI agents (and humans) working in this repo.
 
 ## What this is
 
-`palwarden` is operational tooling for a **Palworld dedicated server**. It runs
-two ways from the same scripts:
+`palwarden` is Docker-only operational tooling for a **Palworld dedicated server**.
+The image runs the game (`PALWARDEN_MODE=embedded`) or monitors an existing one
+(`PALWARDEN_MODE=external`), with services supervised by **s6-overlay**.
 
-- **Bare metal / VM** (systemd) — deployed by `install.sh` to real paths
-  (`/usr/local/sbin`, `/etc/systemd/system`, …).
-- **Docker (all-in-one)** — one image (`docker/`) that either runs the server
-  itself (`PALWARDEN_MODE=embedded`) or manages an existing one
-  (`PALWARDEN_MODE=external`), supervised by **s6-overlay**.
-
-Start with `README.md`, `docs/architecture.md`, `docs/tools.md`, and
-`docs/docker-roadmap.md`.
+Start with `README.md`, `docker/README.md`, `docs/architecture.md`, and `docs/tools.md`.
 
 ## Layout
 
@@ -23,28 +17,25 @@ Start with `README.md`, `docs/architecture.md`, `docs/tools.md`, and
 | `sbin/` | Operational commands (bash + python3). The real logic. |
 | `lib/` | Sourced helpers (`palworld-notify`, config diff/summary). |
 | `bin/` | `palworld-config-parser` — first-party Python tool that applies env vars to `PalWorldSettings.ini` (replaced a third-party binary). |
-| `systemd/`, `needrestart/`, `config/` | Bare-metal units, hooks, config templates. |
+| `config/` | Reference config templates (some used by tests). |
 | `webui/` | Third-party MIT config editors (keep `LICENSE.upstream-mit`). |
 | `docker/` | Dockerfile, `compose.yaml`, entrypoint, `s6-rc.d/` services, shims. |
 | `tests/` | `./tests/run.sh` (unit) / `--integration` (docker). |
-| `docs/` | Architecture, per-tool reference, runbook, roadmap. |
+| `docs/` | Architecture, per-tool reference, and runbook. |
 
 ## Core conventions
 
-**Keep scripts host-portable.** The `sbin/` scripts run on bare metal *and* in
-the container. Never hardcode container assumptions — gate them behind
-environment variables with **bare-metal-preserving defaults**:
+**Keep scripts testable.** Use the existing environment overrides for paths,
+accounts, and fixture helpers. Do not add a native deployment path.
 
-- `PALWORLD_USER`/`PALWORLD_GROUP` (default `palworld`; container `steam`)
-- `PALWARDEN_CONTAINER=1` selects in-container branches (e.g. graceful
-  restart/stop use `s6-svc` instead of systemd)
+- `PALWORLD_USER`/`PALWORLD_GROUP` select the service account (`steam` in the image).
 - `PALWORLD_STEAMCMD`, `PALWORLD_DROP_PRIV`, `PALWORLD_INSTALL_DIR`,
   `PALWORLD_CONFIG_FILE`, `PALWORLD_PUBLIC_INFO_FILE`, `PUBLIC_HOSTNAME`, …
 
 Use `${VAR-default}` (not `${VAR:-default}`) when an explicit empty override must
 be honored (see `palworld-update`'s `PALWORLD_DROP_PRIV`).
 
-**Container host-isms** are handled by shims in `docker/shims/` (`systemctl`→s6,
+**In-container command adapters** are handled by shims in `docker/shims/` (`systemctl`→s6,
 `sudo`→passthrough), installed ahead on `PATH` in the image only. Prefer adding
 to the shim over forking a script.
 
@@ -125,7 +116,7 @@ via env (as the existing scripts do). Fixtures live in `tests/fixtures/`.
   parent `sh -c '...pattern...'`.
 - **Named-volume ownership**: pre-create paths in the image owned by `steam` so
   fresh volumes inherit it; never recursively `chown` a mounted volume at runtime
-  (see runbook §11).
+  (see runbook §3).
 - **Palworld rewrites config but preserves values.** Measured on v1.0.1 (empty
   world, 4 restarts, files mutable): every custom value survived and all 119 keys
   were retained; the game normalises `PalWorldSettings.ini` and expands
