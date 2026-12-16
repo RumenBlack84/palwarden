@@ -1,49 +1,24 @@
-# Discord player-initiated wake — proposed specification
+# Discord player-initiated wake — historical design specification
 
 Date: 2026-11-11
-Status: DESIGN ACCEPTED at the reviewed digest in section 9; subsequent
-clarifications below require final-plan review. No execution approval.
-Source: https://github.com/RumenBlack84/palwarden/issues/23
-Source updated: 2026-11-04T04:12:21Z; inspected 2026-11-11T18:42:42-05:00.
-Issue title: Discord wake bot: player-initiated server wake (least-privilege, knock-token only)
-Source comments at intake: none.
+This public edition records the design for [issue #23](https://github.com/RumenBlack84/palwarden/issues/23), whose implementation merged in [PR #24](https://github.com/RumenBlack84/palwarden/pull/24). It is not the exact reviewed draft or an operator runbook. Proposed interfaces and acceptance criteria describe the design at the time; consult the [Discord bot setup guide](../../discord-bot-setup.md) for current behavior and procedures.
 
-## 1. Goal and authority
+## 1. Goal and scope
 
 An authorized Discord bot makes an authenticated wake request on behalf of an
 eligible player. Players never receive or submit an infrastructure credential.
 The bot can request a start and see minimal request status, not administer the
 server. Existing game authentication remains unchanged.
 
-Brian has explicitly approved the separate Discord sidecar direction (D4).
-This approves the additional optional container alongside Palwarden, managed
-through Compose; it does not approve every networking or packaging detail.
-Brian has also approved D1: any member of the configured guild may request a
-wake by default, with optional restriction to selected roles. A companion bot
-setup and guild-installation guide is a required deliverable.
-Brian has approved the player-facing `/wake` slash-command interaction: select
-the command directly in Discord, without mentioning the bot, supplying a token
-or selecting a server; replies are private to the requesting player. This
-approves the single configured target and ephemeral interaction aspects of
-D2/D6, not all remaining API, deployment or disclosure details.
-Other decisions remain proposals. PostgreSQL is a future possibility, not part
-of this feature; the current proposal retains SQLite without adding a database
-service or a speculative database abstraction.
-
-Sidecar direction approval is not final plan or execution approval. No implementation,
-worker dispatch, Discord registration/message, tracker mutation, commit, push,
-installation, live restart, merge, or deployment is authorized by this draft.
-
-Companion provisional outline:
-`../plans/2026-11-11-discord-player-wake-outline.md`.
-That outline is not the implementation-ready plan required after independent
-specification review. Review findings and their disposition must be recorded
-before deriving that plan; then independently review it against source.
+The design chooses an optional Discord sidecar managed through Compose. Any
+member of the configured guild may request a wake by default, with an option to
+restrict it to selected roles. Players select `/wake` directly in Discord; they
+do not mention the bot, supply a token, or choose a server. Replies are private
+to the requester. The design retains SQLite rather than adding a database service.
 
 ## 2. Repository evidence at intake
 
-Checkout: `RumenBlack84/discord-wake-bot-player-initiated-server-wake-le`.
-HEAD: `d4c71b4`; initial working tree clean.
+The line references below describe the pre-implementation revision `d4c71b4`.
 
 - `sbin/palwarden-webui:494-522`: `wake_admission` rejects non-idle lifecycle
   state and queued/running disruptive jobs, then mints generation and expiry.
@@ -67,13 +42,10 @@ HEAD: `d4c71b4`; initial working tree clean.
 - `docs/superpowers/specs/2026-11-03-docker-only-migration.md:3,23-36` is awaiting
   user sign-off. Do not silently implement that migration as part of this work.
 
-Existing idle/knock design excludes Discord from its initial scope but permits
-explicit authenticated wake with UDP disabled. Documentation status labels can
-be historical; the source observations above, not old completion prose, ground
-this proposal. Graphify was not run: targeted tracing located the relevant small
-set of scripts and shared contracts without a whole-repository graph.
+The existing idle/knock design excluded Discord from its initial scope but
+permitted explicit authenticated wake with UDP disabled.
 
-## 3. Proposed decisions requiring Brian's approval
+## 3. Design decisions
 
 | ID | Recommended v1 decision | Alternative / consequence |
 |---|---|---|
@@ -84,7 +56,7 @@ set of scripts and shared contracts without a whole-repository graph.
 | D5 — approved | Start any safely stopped/wanted-down game service, including ordinary manual stops; maintenance protections take precedence | VM resume / Wake-on-LAN / Proxmox control excluded |
 | D6 — approved | Ephemeral slash-command replies; status and operator-configured server label only; share minimal bot-wake progress with subsequent eligible requesters | Never include passwords, addresses/join details, players, logs, or filesystem paths |
 | D7 — deployment decision approved | Retain the two-container unprivileged design and accept authenticated reachability to an existing host-published WebUI; a separate network-policy container is deferred hardening | No new host systemd units, temporary-root bootstrap or policy sidecar; preserve separate administrator credentials, unpublished REST, wake-only socket and server-side fences; do not claim complete management-network isolation |
-| D8 — approved after live testing | UDP knock is off by default and its listener is not started when Discord wake is enabled | Keep the saved UDP preference intact; leave the local CLI, panel wake, game port and lifecycle safeguards unchanged |
+| D8 — deployment decision | UDP knock is off by default and its listener is not started when Discord wake is enabled | Keep the saved UDP preference intact; leave the local CLI, panel wake, game port and lifecycle safeguards unchanged |
 
 Authorization policy defaults to `guild_members`. Operators may explicitly select
 `selected_roles`, which requires a nonempty list of valid role IDs; membership in
@@ -96,11 +68,8 @@ No role/account linking is needed for guild-members-only v1. Discord's verified
 interaction member data is the authority for guild/user/role assertions at the
 bot; display names or user-supplied command text are not identities.
 
-The issue permits either UDP or a scoped endpoint despite its title. Brian has
-approved the dedicated Unix-socket wake/status direction, scoped credential and
-separate sidecar networking. This replaces the original shared-network proposal
-in response to SPEC-01. It is design-direction approval, not implementation or
-security-test acceptance.
+The dedicated Unix wake socket, scoped credential, and separate sidecar network
+replace the original shared-network proposal in response to SPEC-01.
 
 ## 4. Requirements and boundaries
 
@@ -114,13 +83,13 @@ security-test acceptance.
 - R3 Lifecycle: reuse `wake_admission`, `server_wake`, CLI fence validation and
   `start_if_down`. No restart, stop, config apply, maintenance acknowledgement,
   background retry after maintenance, or extension of the existing 15s fence.
-  Brian approved waking any confirmed safely stopped/wanted-down game service,
+  Wake applies to any confirmed safely stopped/wanted-down game service,
   including after an ordinary manual stop, not only after automatic idle stop.
   Active/failed maintenance, unsafe/unknown state and other lifecycle refusals
   always take precedence; manual stop is not itself a persistent wake inhibit.
-- R4 Abuse: retain global KNOCK_COOLDOWN (existing default 600s). Additionally
-  Brian approved defaults of one new request per user per 60s and five new requests per bot
-  per 60s, with only one outstanding BOT-ADMITTED wake job per server. Admission quotas live
+- R4 Abuse: retain global KNOCK_COOLDOWN (existing default 600s). Default to
+  one new request per user per 60s and five new requests per bot per 60s, with
+  only one outstanding BOT-ADMITTED wake job per server. Admission quotas live
   on the Palwarden side and survive web service/container recreation. A compromised
   bot can lie about player IDs; aggregate and lifecycle cooldown remain the hard
   boundary. Document this residual risk rather than claiming independent player
@@ -137,9 +106,8 @@ security-test acceptance.
   or quota charge. A replay with changed identity/payload is a conflict. Distinct
   interactions during an outstanding wake receive that safe outstanding status
   without another job; never silently enqueue a future wake.
-  Brian explicitly chose to return the existing bot-initiated wake's minimal
-  progress/status to another eligible requesting player rather than merely say
-  busy. No initiating player's identity or administrator job metadata is exposed.
+  Return minimal progress/status for the existing bot wake to another eligible
+  player. Do not expose the initiating player's identity or admin job metadata.
 - R6 Truthful feedback: accepted is not started; worker-running alone is not
   ready; service-running alone is not REST healthy. Report cooldown with numeric
   retry-after. If startup occurs without configured readiness, report
@@ -158,12 +126,11 @@ security-test acceptance.
   receipt/quota state or restart must not create a delayed/duplicate wake.
   Persisted maintenance inhibits wake unchanged. Preserve existing deployments
   and host-portable scripts; no new bare-metal/systemd bot feature in v1.
-  Brian approved the safety properties: expired requests never execute despite
+  Required safety properties: expired requests never execute despite
   wall-clock rollback; crash/uncertain outcomes never automatically create a
   replacement wake; concurrent duplicates cannot publish a second job or return
-  a misleading terminal result. The execution-time freshness mechanism and
-  publication/reconciliation exclusion are design-accepted, not implemented or
-  runtime-verified fixes to SPEC-02/SPEC-03.
+  a misleading terminal result. See §10 for the design disposition of
+  SPEC-02 and SPEC-03.
 
 Non-goals: server selection, buttons, account linking, public interaction webhook,
 public wake API, status dashboard, new idle policy,
@@ -172,7 +139,7 @@ The bot cannot function when its host/container stack is powered down.
 
 ## 5. Proposed interface and result contract
 
-The following are NEW interfaces, not claims about current endpoints.
+These are the proposed interfaces at design time; see the setup guide for shipped behavior.
 
 Serve the following HTTP-shaped protocol ONLY over the dedicated Unix-domain
 socket, not the panel TCP listener. Reuse shared validation/admission logic, not
@@ -324,44 +291,21 @@ may report the outstanding request; no promise of unsolicited recovery messages.
 | A9 / R6,R9 | Discord 429/outage, lost HTTP response, polling timeout, reconnect and failed reply do not silently resubmit a new wake |
 | A10 / all | Companion guide `docs/discord-bot-setup.md`, linked from README and Docker docs, covers app creation, minimal permissions/scopes/intents, guild installation, obtaining guild/role IDs, secret provisioning, Compose startup, explicit command registration, default/role-restricted access, smoke checks, troubleshooting, rotation/revocation and removal; offline runbook covers state retention, stuck maintenance and non-destructive disable/rollback |
 
-Unit, Docker and real-Discord/game evidence are separate. Fakes prove contract
-behavior, not Discord registration, live game readiness or production health.
-Real Discord registration/messages and disposable real-game checks need explicit
-approval. No production restart is authorized.
+Unit, Docker, live Discord, and real-game evidence are separate. Fakes can
+verify contract behavior, not Discord registration, live game readiness, or
+production health.
 
-## 9. Review ledger and open gates
+## 9. Historical review disposition
 
-- Initial independent review via explicitly approved native Hermes reviewer:
-  CHANGES REQUIRED. Fresh home-review/Qwen re-review through Orca subsequently
-  ACCEPTED design candidate SHA256
-  `3ca1ef7be2808103c423db0bee2eb1fd3ed4b64ee11db632edb1c14ef5173aae`
-  at HEAD `d4c71b4205caecd68bbd41be088dc0e6f03ef37a`.
-  Dispatch `ctx_5958cb37499a`, report `msg_4b42da77e880`.
-  SPEC-01..SPEC-04 are design-accepted; all runtime acceptance remains pending.
-  SPEC-05..SPEC-08 clarifications were incorporated after that reviewed digest
-  and are included in final-plan review, not retroactively labelled reviewed.
-  See `2026-11-11-discord-player-wake-review.md`. No implementation worker launched.
-- Final plan: `../plans/2026-11-11-discord-player-wake.md` replaces the historical
-  provisional outline; independent plan review and human approval remain gates.
-- Baseline runtime suites: NOT RUN (inspection/design only).
-- Coordinator observations: existing docs and lifecycle module docstring disagree
-  on lock-order prose; preserve actual existing wake lock path and require reviewer
-  to trace new store lock acquisition. Do not repair unrelated prose/code here.
-- Approved: D1 guild-wide default with optional selected-role restrictions;
-  D3/D4 scoped wake credential over a dedicated Unix socket with separate
-  networking (detailed provisioning/packaging and verification still pending).
-  Companion bot setup/guild-installation documentation is explicitly required.
-- Initial per-player/aggregate limits and manual-stop/coalescing policy are
-  approved. Section 10 engineering dispositions for SPEC-01 through SPEC-04
-  passed independent design re-review before final plan derivation.
-- Orca code64/home-review explicit-TUI assignment/result handshakes passed;
-  attached-terminal liveness/cleanup remains a qualified limitation, not a gate
-  bypass. Native default-profile ask/reply passed separately. See run checkpoint.
-- Pending: revised security/lifecycle spec review, dependency pin/compatibility
-  verification, final implementation plan review, execution budgets and explicit
-  plan AND execution approval. No code, Docker, Discord or game tests have run.
+Initial independent review requested changes. A second review accepted the
+revised design for SPEC-01 through SPEC-04. SPEC-05 through SPEC-08 were later
+clarifications covered by the implementation plan review. These were design
+and planning verdicts, not runtime test results or attestations about this
+edited edition. See the [design review](2026-11-11-discord-player-wake-review.md),
+[implementation plan](../plans/2026-11-11-discord-player-wake.md), and
+[plan review](../plans/2026-11-11-discord-player-wake-review.md).
 
-## 10. Detailed engineering contracts for independent re-review
+## 10. Detailed engineering contracts
 
 This section resolves earlier unspecified mechanisms; where earlier text is
 less specific, these contracts govern. These are proposed implementation
@@ -564,5 +508,5 @@ No live production, Discord registration or host-firewall mutation is authorized
 by this design. Select dependency versions from official package/API metadata
 and verify Python/API compatibility during final planning; exercise the actual
 built adapter after implementation, not as a circular prerequisite to planning.
-Independent review must accept these contracts or return bounded design findings;
-only then derive and independently review an implementation-ready TDD plan.
+The historical design and plan reviews are summarized in §9. That review
+history does not establish a runtime test result.
