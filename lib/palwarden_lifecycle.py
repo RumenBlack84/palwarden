@@ -1166,15 +1166,20 @@ def acknowledge_maintenance(confirm=False, timeout=5.0):
     except LifecycleError as e:
         sys.stderr.write("palwarden_lifecycle: %s\n" % e)
         return EX_DATAERR
-    # A game in crash backoff is not deliberately stopped. Require both an s6
-    # down state and the wanted-down marker. This never starts the game.
+    # A process being absent is not sufficient; s6 must also have finished
+    # teardown and persistently want the service down.
+    from palwarden_supervised import Refused, Supervisor
+
     service = os.environ.get("PALWARDEN_LIFECYCLE_SERVICE") or DEFAULT_SERVICE
-    state = service_state(service)
     try:
-        if state != "stopped":
+        try:
+            stopped = Supervisor(_s6_service_dir(service)).finished()
+        except Refused:
+            stopped = False
+        if not stopped:
             sys.stderr.write(
                 "palwarden_lifecycle: refusing: %s is not confirmed "
-                "stopped/wanted-down (service_state=%r)\n" % (service, state)
+                "stopped/wanted-down with finish completed\n" % service
             )
             try:
                 release(fd)

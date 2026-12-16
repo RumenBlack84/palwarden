@@ -702,18 +702,11 @@ err="$(cli acknowledge-maintenance 2>&1 >/dev/null)" || rc=$?
     || fail "6f: missing --confirm rc=$rc (want 64)"
 
 if [ "$(id -u)" = "0" ]; then
-    # Root harness: full happy path with a stub systemctl reporting a
-    # CONFIRMED wanted-down service (inactive + disabled — F7: plain
-    # "inactive" is crash-backoff for an enabled unit and must NOT ack).
-    cat > "$WORK/systemctl-stub" <<'STUB'
-#!/bin/sh
-case "$1" in
-    is-active)  echo inactive; exit 3 ;;
-    is-enabled) echo disabled; exit 1 ;;
-    *) exit 2 ;;
-esac
-STUB
-    chmod +x "$WORK/systemctl-stub"
+    mkdir -p "$WORK/ack-bin" "$WORK/ack-svc/palworld-server"
+    touch "$WORK/ack-svc/palworld-server/down"
+    printf '#!/bin/sh\necho "false false false -1"\n' > "$WORK/ack-bin/s6-svstat"
+    printf '#!/bin/sh\nexit 0\n' > "$WORK/ack-bin/s6-svwait"
+    chmod +x "$WORK/ack-bin/"*
     palwarden_lifecycle_ensure_unsafe() {
         python3 -c 'import os,sys; sys.path.insert(0, os.environ["LIB"]); import palwarden_lifecycle as lc; lc.write_state("unsafe", operation="restore", rotate=True); print("set")'
     }
@@ -721,7 +714,7 @@ STUB
     gen_before="$(python3 -c 'import os,sys; sys.path.insert(0, os.environ["LIB"]); import palwarden_lifecycle as lc; print(lc.read_state()["generation"])')"
     rc=0
     err="$(
-        export PALWARDEN_SYSTEMCTL_BIN="$WORK/systemctl-stub"
+        export PATH="$WORK/ack-bin:$PATH" PALWARDEN_S6_SVC_DIR="$WORK/ack-svc"
         cli acknowledge-maintenance --confirm 2>&1 >/dev/null
     )" || rc=$?
     [ "$rc" -eq 0 ] && pass "6f: root acknowledge-maintenance clears unsafe state" \
@@ -733,18 +726,11 @@ STUB
         && pass "6f: generation rotated by acknowledge" \
         || fail "6f: generation not rotated"
     # A live (active) service must be refused even for root.
-    cat > "$WORK/systemctl-stub-active" <<'STUB'
-#!/bin/sh
-case "$1" in
-    is-active) echo active; exit 0 ;;
-    *) exit 2 ;;
-esac
-STUB
-    chmod +x "$WORK/systemctl-stub-active"
+    printf '#!/bin/sh\necho "true false false 123"\n' > "$WORK/ack-bin/s6-svstat"
     python3 -c 'import os,sys; sys.path.insert(0, os.environ["LIB"]); import palwarden_lifecycle as lc; lc.write_state("unsafe", operation="restore", rotate=True)' >/dev/null
     rc=0
     err="$(
-        export PALWARDEN_SYSTEMCTL_BIN="$WORK/systemctl-stub-active"
+        export PATH="$WORK/ack-bin:$PATH" PALWARDEN_S6_SVC_DIR="$WORK/ack-svc"
         cli acknowledge-maintenance --confirm 2>&1 >/dev/null
     )" || rc=$?
     [ "$rc" -ne 0 ] && pass "6f: acknowledge refused while service is active" \
@@ -1063,10 +1049,16 @@ lc_reset_idle
 mkdir -p "$WORK/svc/palworld-server" "$WORK/bin"
 cat > "$WORK/bin/s6-svstat" <<'S6'
 #!/bin/sh
+if [ "$1" = -o ]; then
+    if [ -f "$3/down" ]; then echo 'false false false -1'
+    else echo 'false true true -1'; fi
+    exit 0
+fi
 echo 'down (no pid)'
 exit 1
 S6
-chmod +x "$WORK/bin/s6-svstat"
+printf '#!/bin/sh\n[ ! -f "$4/finish-blocked" ]\n' > "$WORK/bin/s6-svwait"
+chmod +x "$WORK/bin/s6-svstat" "$WORK/bin/s6-svwait"
 st11e="$(env PATH="$WORK/bin:/usr/bin:/bin" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \
     python3 -c 'import palwarden_lifecycle as lc; print(lc.service_state())')"
@@ -1095,6 +1087,10 @@ if [ "$(id -u)" = "0" ]; then
     assert_contains "$st" '"status": "unsafe"' "11f: refused ack left the marker untouched"
     gen_after="$(python3 -c 'import palwarden_lifecycle as lc; print(lc.read_state()["generation"])')"
     assert_eq "$gen_before" "$gen_after" "11f: refused ack did not rotate the generation"
+    touch "$WORK/svc/palworld-server/down" "$WORK/svc/palworld-server/finish-blocked"
+    assert_rc 75 "${ack_env[@]}" python3 -m palwarden_lifecycle acknowledge-maintenance --confirm
+    assert_contains "$(cli state --json)" '"status": "unsafe"' "11f: unfinished teardown keeps maintenance fenced"
+    rm -f "$WORK/svc/palworld-server/finish-blocked"
     # stopped + wanted-down: succeed without starting anything (no systemctl
     # binary exists on the stub PATH; s6-svstat is read-only).
     touch "$WORK/svc/palworld-server/down"
@@ -1191,14 +1187,12 @@ out="$(env LC_LIB="$LIB" "$WORK/help_probe.sh" mutate --help 2>/dev/null)"
 assert_eq "$out" "enrolled" \
     "12b: --help among mutating args must NOT skip the lock (shim discards it)"
 
-# 12c (R6). Ack must check the SAME service it names in its refusal —
-#     service_state(service), not the module default. Scoped to the
-#     acknowledge function (another call site already passes it correctly).
+# 12c (R6). Ack must check the SAME supervisor it names in its refusal.
 if sed -n '/def acknowledge_maintenance/,/^def _cmd_acknowledge/p' \
-        lib/palwarden_lifecycle.py | grep -q 'service_state(service)'; then
+        lib/palwarden_lifecycle.py | grep -Fq 'Supervisor(_s6_service_dir(service)).finished()'; then
     pass "12c: acknowledge checks the configured service identity"
 else
-    fail "12c: acknowledge calls service_state() without the configured service"
+    fail "12c: acknowledge does not confirm the named s6 service has finished"
 fi
 
 # 12d (R5b). A successful wake must rotate the generation so sibling wakes

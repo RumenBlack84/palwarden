@@ -113,16 +113,9 @@ fi
 palworld_notify warning "Palworld update detected: local build \`${current:-unknown}\`, remote build \`${remote}\`. Starting graceful maintenance flow."
 /usr/local/sbin/palworld-fps mark "Palworld update detected" --category update --details "local=${current:-unknown}; remote=${remote}" >/dev/null 2>&1 || true
 
-was_active=0
-if systemctl is-active --quiet "$SERVICE"; then
-  was_active=1
-  if ss -H -lntp | grep -q ':8212'; then
-    /usr/local/sbin/palworld-graceful-stop --wait "$WAIT_SECONDS" --message "$NOTICE_MESSAGE"
-  else
-    palworld_notify warning "REST API not available; stopping ${SERVICE} through s6 before update."
-    systemctl stop "$SERVICE"
-  fi
-fi
+was_active=$(palworld_supervised active)
+"${PALWARDEN_GRACEFUL_STOP_BIN:-/usr/local/sbin/palworld-graceful-stop}" \
+  --wait "$WAIT_SECONDS" --message "$NOTICE_MESSAGE"
 
 cmd=("$STEAMCMD" +force_install_dir "$INSTALL_DIR" +login anonymous +app_update "$APP_ID")
 if [[ "$VALIDATE" -eq 1 ]]; then

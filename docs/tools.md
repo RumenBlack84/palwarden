@@ -34,19 +34,29 @@ Shell and Python share the same inode and flock protocol
 instead of re-locking.
 
 ### `palworld-graceful-stop`
-`/usr/local/sbin/palworld-graceful-stop [--wait SECONDS] [--message TEXT]`
+`/usr/local/sbin/palworld-graceful-stop [--wait SECONDS] [--message TEXT] [--stop-timeout SECONDS]`
 
-Stops the embedded s6 service with SIGINT (the game saves on exit), waits for
-it to stop, and leaves it wanted-down. `--wait` and `--message` are accepted for
-compatibility but do not delay the stop or send in-game notice.
+An already-asleep game is a no-op, even with an explicit notice window. For a
+running game, the helper prevents s6 from respawning it, requests a REST save,
+then requests shutdown with a 30-second default player notice. An explicit
+`--wait` replaces that notice. The separate stop confirmation budget defaults
+to 120 seconds after the notice. If local REST is not configured or refuses
+the initial connection, the helper sends one SIGINT instead and waits for the
+game to save and exit without a countdown. Neither helper force-kills the game.
+An uncertain REST shutdown is not retried. A failed stop leaves wake fenced;
+see the [runbook](palworld-service-runbook.md#17-idle-shutdown-and-knock-wake).
+Use the graceful helpers for game maintenance. Direct `systemctl stop` inside
+the image is a low-level s6 shim operation: it skips REST and the notice, and
+uses the s6 service's termination rules rather than these deadlines.
 
 ### `palworld-graceful-restart`
-`/usr/local/sbin/palworld-graceful-restart [--startup-timeout S] [--apply-config] [--apply-engine]`
+`/usr/local/sbin/palworld-graceful-restart [--wait S] [--message TEXT] [--stop-timeout S] [--startup-timeout S] [--apply-config] [--apply-engine]`
 
-Stops and starts the embedded s6 service. When REST is configured it polls for
-readiness and warns if the API does not answer by the deadline; when REST is
-unconfigured it explicitly skips that check. It records lifecycle events.
-Legacy notice options are accepted but are not used for the s6 stop.
+Uses the same stop rules, then starts only after confirming shutdown. The
+startup budget defaults to 180 seconds for process start and REST readiness.
+If REST was not configured, process-up is reported with readiness unverified.
+If readiness times out, the command fails without stopping or restarting again.
+Legacy `--empty-wait` and `--empty-message` are accepted but have no effect.
 
 `--apply-config` / `--apply-engine` run `palworld-config-apply-env` /
 `palworld-engine-config apply` in the window where the server is fully stopped

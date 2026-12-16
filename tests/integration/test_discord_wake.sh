@@ -773,7 +773,7 @@ fi
 # start. The boot start is the entrypoint's wanted-up design, NOT a wake.
 # =============================================================================
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
-docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 sleep 2
 base_starts="$(game_starts "$MAIN")"
 if [ "$base_starts" -ge 1 ]; then
@@ -781,7 +781,7 @@ if [ "$base_starts" -ge 1 ]; then
 else
   fail "5: no boot start visible"
 fi
-if docker exec "$MAIN" palworld-graceful-stop > "$SCRATCH/stop.log" 2>&1; then
+if docker exec "$MAIN" palworld-graceful-stop --wait 0 > "$SCRATCH/stop.log" 2>&1; then
   pass "5: manual graceful stop accepted"
 else
   fail "5: graceful stop failed: $(cat "$SCRATCH/stop.log")"
@@ -1077,7 +1077,7 @@ except Exception as e:
     print("FAIL", type(e).__name__)')"
 assert_contains "$main_panel" "HTTP" "8: panel is LIVE inside main (positive control)"
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
-docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 sleep 2
 docker exec "$MAIN" palworld-api metrics >"$SCRATCH/metrics8.log" 2>&1; api8_rc=$?
 assert_eq "$api8_rc" "0" "8: REST is LIVE inside main via the real REST client (positive control)"
@@ -1135,7 +1135,7 @@ fi
 # wake readiness path) must never deliver admin Authorization to it. The
 # sentinel is the synthetic fixture admin password; only counts are printed.
 # =============================================================================
-if ! docker exec "$MAIN" palworld-graceful-stop >"$SCRATCH/stop9.log" 2>&1; then
+if ! docker exec "$MAIN" palworld-graceful-stop --wait 0 >"$SCRATCH/stop9.log" 2>&1; then
   fail "9: graceful stop failed"
 fi
 wait_svc "$MAIN" palworld-server down 90 || fail "9: server did not stop"
@@ -1268,7 +1268,7 @@ fi
 assert_rc 0 docker exec "$MAIN" grep -Fxq 'KNOCK_ENABLED="true"' /var/lib/palwarden-ops/palwarden.env
 assert_eq "$(svc_state "$MAIN" palworld-knock)" "down" "10: s6 keeps UDP knock stopped with Discord wake enabled"
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
-docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 sleep 2
 
 # =============================================================================
@@ -1303,7 +1303,7 @@ assert_contains "$(cat "$SCRATCH/11a-panel.out")" "http=20" "11a: panel admin wa
 assert_contains "$(cat "$SCRATCH/11a-cli.out")" "already_running" "11a: local CLI wake truthful while running"
 lifecycle_diag 11a
 # 11b: game DOWN — concurrent controllers must produce EXACTLY ONE start.
-docker exec "$MAIN" palworld-graceful-stop >"$SCRATCH/stop11b.log" 2>&1 || fail "11b: stop failed"
+docker exec "$MAIN" palworld-graceful-stop --wait 0 >"$SCRATCH/stop11b.log" 2>&1 || fail "11b: stop failed"
 wait_svc "$MAIN" palworld-server down 90 || fail "11b: server did not stop"
 s1="$(game_starts "$MAIN")"
 assert_rc 0 docker exec "$MAIN" python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 8211)); s.close()'
@@ -1337,7 +1337,7 @@ conf="$(docker exec "$BOT" python3 /fixtures/wake_probe.py single 51000000000000
 assert_contains "$conf" "code=conflict_identity" "11c: same interaction id with changed identity conflicts (no silent re-wake)"
 # 11d: maintenance race — a real held maintenance transaction blocks every
 # wake controller and no start happens until it is released.
-docker exec "$MAIN" palworld-graceful-stop >"$SCRATCH/stop11d.log" 2>&1 || fail "11d: stop failed"
+docker exec "$MAIN" palworld-graceful-stop --wait 0 >"$SCRATCH/stop11d.log" 2>&1 || fail "11d: stop failed"
 wait_svc "$MAIN" palworld-server down 90 || fail "11d: server did not stop"
 s3="$(game_starts "$MAIN")"
 docker exec -d -u root "$MAIN" sh -c 'python3 /fixtures/maintenance_hold.py 25 >/tmp/maint.log 2>&1'
@@ -1372,7 +1372,7 @@ assert_eq "$(game_starts "$MAIN")" "$((s3b + 1))" "11d: exactly one start after 
 # afterwards.
 docker exec -u root "$MAIN" s6-svc -d /run/service/wake-api >/dev/null 2>&1
 wait_svc "$MAIN" wake-api down 30 || fail "11e: wake-api would not stop"
-docker exec "$MAIN" palworld-graceful-stop >"$SCRATCH/stop11e.log" 2>&1 || fail "11e: stop failed"
+docker exec "$MAIN" palworld-graceful-stop --wait 0 >"$SCRATCH/stop11e.log" 2>&1 || fail "11e: stop failed"
 wait_svc "$MAIN" palworld-server down 90 || fail "11e: server did not stop"
 s5="$(game_starts "$MAIN")"
 docker exec "$MAIN" rm -f /tmp/pwtest-resume >/dev/null 2>&1
@@ -1452,7 +1452,7 @@ restore_daemon() {
   wait_svc "$MAIN" wake-api up 60 || fail "12: wake-api did not resume"
 }
 stop_game() {
-  docker exec "$MAIN" palworld-graceful-stop >"$SCRATCH/stop12.log" 2>&1 || true
+  docker exec "$MAIN" palworld-graceful-stop --wait 0 >"$SCRATCH/stop12.log" 2>&1 || true
   wait_svc "$MAIN" palworld-server down 90 || fail "12: server did not stop"
 }
 
@@ -1681,7 +1681,7 @@ sleep 15   # let the boot-start cooldown settle before quota wakes
 BOOT_AFTER="$(docker exec "$MAIN" cat /proc/sys/kernel/random/boot_id)"
 assert_eq "$BOOT_AFTER" "$BOOT_BEFORE" "14: force recreation is NOT a kernel boot (boot id unchanged, honestly labeled)"
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
-docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 python3 /stub.py >/dev/null 2>&1
+docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 sleep 2
 stop_game
 s14="$(game_starts "$MAIN")"

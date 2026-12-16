@@ -140,7 +140,7 @@ case "$cmd" in
   # The `down` marker is OURS to maintain (s6-svc -d creates no file; see
   # lib/palwarden-lifecycle-bash): mark before the stop so a reader can never
   # observe "down without marker" for a wanted-down service.
-  stop)    palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1; if is_server_svc; then palworld_wanted_down_mark; fi; s6-svc -wD -d "$svcdir" 2>/dev/null; exit $? ;;
+  stop)    palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1; if is_server_svc; then palworld_wanted_down_mark || exit 1; fi; s6-svc -wD -d "$svcdir" 2>/dev/null; exit $? ;;
   restart) palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1; if is_server_svc; then palworld_wanted_down_clear; fi; s6-svc -r "$svcdir" 2>/dev/null; exit $? ;;
   daemon-reload|enable|disable) exit 0 ;;
   list-timers) echo "container: timers run as s6 services (palwarden-run-periodic/-daily)"; exit 0 ;;

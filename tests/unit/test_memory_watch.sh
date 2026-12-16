@@ -103,42 +103,6 @@ assert_rc 0 restarted
 assert_contains "$out" "cgroup" "service cgroup pressure is reported"
 
 # ===========================================================================
-# The restart the watchdog invokes must not stall. In the container,
-# graceful-restart used to wait the full startup timeout for a REST API that was
-# never configured — with the watchdog on a 5-minute timer, that overlaps the
-# next tick.
-# ===========================================================================
-RESTART="$DIR/../../sbin/palworld-graceful-restart"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/s6-svc"
-cat > "$WORK/bin/sudo" <<'EOF'
-#!/usr/bin/env bash
-exec "$@"
-EOF
-chmod +x "$WORK/bin/s6-svc" "$WORK/bin/sudo"
-
-# palworld-api exits 2 when REST is not enabled / has no admin password
-printf '#!/usr/bin/env bash\nexit 2\n' > "$WORK/bin/api-unconfigured"
-# ...and 0 once it answers
-printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/api-ready"
-chmod +x "$WORK/bin/api-unconfigured" "$WORK/bin/api-ready"
-
-mkdir -p "$WORK/service/palworld-server"
-run_restart() {
-  PATH="$WORK/bin:$PATH" \
-  PALWARDEN_S6_SVC_DIR="$WORK/service" PALWORLD_API_BIN="$1" \
-  PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
-    timeout 20 bash "$RESTART" --startup-timeout 15
-}
-
-start=$SECONDS
-out="$(run_restart "$WORK/bin/api-unconfigured" 2>&1)"; rc=$?
-elapsed=$(( SECONDS - start ))
-assert_eq "$rc" "0" "unconfigured REST: restart exits 0"
-assert_contains "$out" "not configured" "unconfigured REST: says readiness was skipped"
-if [ "$elapsed" -lt 5 ]; then pass; else fail "unconfigured REST: returned in ${elapsed}s, should be immediate"; fi
-
-out="$(run_restart "$WORK/bin/api-ready" 2>&1)"; rc=$?
-assert_eq "$rc" "0" "ready REST: restart exits 0"
-assert_contains "$out" "restarted" "ready REST: reports the restart"
-
+# Restart readiness is exercised through the supervised helper contract in
+# test_graceful_restart.sh and test_supervised_stop.sh.
 assert_report

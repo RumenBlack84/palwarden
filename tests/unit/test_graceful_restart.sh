@@ -22,20 +22,24 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/svc/palworld-server"
 LOG="$WORK/order.log"
 
-# s6-svc: record down/up transitions. sudo: strip and exec (the script wraps
-# its API probe in sudo). palworld-api: exit 2 = "REST not configured", the
-# fast path that skips the readiness poll without waiting out any timeout.
-cat > "$WORK/bin/s6-svc" <<EOF
+export SUPERVISED_FIXTURE="$WORK" PALWORLD_SETTINGS_ENV="$WORK/missing.env"
+cat > "$WORK/bin/s6-svstat" <<'EOF'
 #!/usr/bin/env bash
-for a in "\$@"; do case "\$a" in -d) echo "s6 down" >> "$LOG";; -u) echo "s6 up" >> "$LOG";; esac; done
+cat "$SUPERVISED_FIXTURE/state"
 EOF
-cat > "$WORK/bin/sudo" <<'EOF'
+cat > "$WORK/bin/s6-svwait" <<'EOF'
 #!/usr/bin/env bash
-exec "$@"
+[[ "$1" == -D ]] && grep -q '^false false false ' "$SUPERVISED_FIXTURE/state"
 EOF
-cat > "$WORK/bin/palworld-api" <<'EOF'
+cat > "$WORK/bin/s6-svc" <<'EOF'
 #!/usr/bin/env bash
-exit 2
+for arg in "$@"; do
+  if [[ "$arg" == -U ]]; then
+    echo "s6 up" >> "$SUPERVISED_FIXTURE/order.log"
+    rm -f "${!#}/down"
+    printf 'true true true 123\n' > "$SUPERVISED_FIXTURE/state"
+  fi
+done
 EOF
 cat > "$WORK/bin/apply-ok" <<EOF
 #!/usr/bin/env bash
@@ -54,9 +58,12 @@ EOF
 chmod +x "$WORK/bin/"*
 
 restart() {  # restart <extra flags...>
+  if [[ -d "$WORK/svc/palworld-server" ]]; then
+    touch "$WORK/svc/palworld-server/down"
+    printf 'false false false -1\n' > "$WORK/state"
+  fi
   PATH="$WORK/bin:$PATH" \
   PALWARDEN_S6_SVC_DIR="$WORK/svc" PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
-  PALWORLD_API_BIN="$WORK/bin/palworld-api" \
   PALWORLD_APPLY_BIN="${APPLY_BIN_OVERRIDE:-$WORK/bin/apply-ok}" \
   PALWARDEN_ENGINE_CONFIG_BIN="$WORK/bin/engine-ok" \
     bash "$TOOL" "$@" 2>&1
@@ -66,13 +73,14 @@ restart() {  # restart <extra flags...>
 : > "$LOG"
 out="$(restart)"; rc=$?
 assert_eq "$rc" "0" "plain restart succeeds"
-assert_eq "$(tr '\n' ';' < "$LOG")" "s6 down;s6 up;" "plain restart runs no apply"
+assert_contains "$out" "readiness unverified" "disabled REST does not masquerade as ready"
+assert_eq "$(tr '\n' ';' < "$LOG")" "s6 up;" "plain restart of a sleeping game does not apply config or request another stop"
 
 # --- --apply-config runs the apply strictly between down and up -------------
 : > "$LOG"
 out="$(restart --apply-config)"; rc=$?
 assert_eq "$rc" "0" "restart with apply succeeds"
-assert_eq "$(tr '\n' ';' < "$LOG")" "s6 down;apply config;s6 up;" \
+assert_eq "$(tr '\n' ';' < "$LOG")" "apply config;s6 up;" \
   "the apply runs after the server is down and before it is started"
 assert_contains "$out" "applied settings while the server was stopped" "and says so"
 
@@ -80,14 +88,14 @@ assert_contains "$out" "applied settings while the server was stopped" "and says
 : > "$LOG"
 out="$(restart --apply-config --apply-engine)"; rc=$?
 assert_eq "$rc" "0" "restart with both applies succeeds"
-assert_eq "$(tr '\n' ';' < "$LOG")" "s6 down;apply config;apply engine;s6 up;" \
+assert_eq "$(tr '\n' ';' < "$LOG")" "apply config;apply engine;s6 up;" \
   "both applies run in the stopped window, config first"
 
 # --- a failed apply still starts the server, and the exit code says so ------
 : > "$LOG"
 out="$(APPLY_BIN_OVERRIDE="$WORK/bin/apply-fail" restart --apply-config)"; rc=$?
 assert_eq "$rc" "1" "a failed apply is reported as a nonzero exit"
-assert_eq "$(tr '\n' ';' < "$LOG")" "s6 down;apply config (failing);s6 up;" \
+assert_eq "$(tr '\n' ';' < "$LOG")" "apply config (failing);s6 up;" \
   "the server is started again even though the apply failed"
 assert_contains "$out" "config apply failed" "the failure is named in the output"
 

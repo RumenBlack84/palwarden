@@ -46,27 +46,35 @@ LOCK="$WORK/lifecycle.lock"
 
 # --- stubs -------------------------------------------------------------------
 mkdir -p "$WORK/bin" "$WORK/svc/palworld-server"
-# s6-svc: logs its argv, and blocks between READY and GO whenever -d is in the
-# argv AND a GO file was configured for this call. Without GO configured the
-# stub never blocks — a forgotten knob must fail an assertion, not the suite.
+export PALWORLD_SETTINGS_ENV="$WORK/missing.env"
+cat > "$WORK/bin/s6-svstat" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == -o ]]; then
+  if [[ -f "$PALWARDEN_S6_SVC_DIR/palworld-server/down" ]]; then
+    echo 'false false false -1'
+  else
+    echo 'true true true 123'
+  fi
+else
+  echo 'up (pid 123 pgid 123) 1 seconds'
+fi
+EOF
+cat > "$WORK/bin/s6-svwait" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$3" == 100 && -n "${S6_GO:-}" && ! -e "$S6_GO" ]]; then exit 99; fi
+if [[ "$3" != 100 && -n "${S6_GO:-}" ]]; then
+  : > "${S6_DOWN_READY:?}"
+  until [[ -e "$S6_GO" ]]; do sleep .05; done
+fi
+exit 0
+EOF
 cat > "$WORK/bin/s6-svc" <<'EOF'
 #!/usr/bin/env bash
 printf 'ARGS:%s\n' "$*" >> "$S6_LOG"
-for a in "$@"; do
-  if [ "$a" = "-d" ] && [ -n "${S6_GO:-}" ]; then
-    : > "${S6_DOWN_READY:?s6-svc stub blocking without a READY path}"
-    until [ -e "$S6_GO" ]; do sleep 0.05; done
-  fi
-done
-exit 0
-EOF
-cat > "$WORK/bin/sudo" <<'EOF'
-#!/usr/bin/env bash
-exec "$@"
-EOF
-cat > "$WORK/bin/palworld-api" <<'EOF'
-#!/usr/bin/env bash
-exit "${STUB_API_RC:-2}"   # 2 = REST not configured (restart's early-exit path)
+case " $* " in
+  *' -Q '*) touch "${!#}/down" ;;
+  *' -U '*) rm -f "${!#}/down" ;;
+esac
 EOF
 chmod +x "$WORK/bin"/*
 : > "$WORK/s6.log"
@@ -146,7 +154,7 @@ reset_knobs() { R="" G="" CUR_LOCK="$LOCK" CUR_LIBDIR=""; }
 R="$WORK/r1" G="$WORK/g1"
 run_stop "$@" >"$WORK/o1" 2>&1 &
 stop_pid=$!
-if ! wait_for "$WORK/r1"; then fail "graceful-stop never reached s6-svc -d"; fi
+if ! wait_for "$WORK/r1"; then fail "graceful-stop never reached the supervised stop wait"; fi
 assert_rc 75 probe_free "concurrent acquire is busy while graceful-stop holds the lock"
 : > "$WORK/g1"
 wait "$stop_pid"; rc=$?
@@ -161,7 +169,7 @@ reset_knobs
 R="$WORK/r2" G="$WORK/g2"
 run_restart "$@" >"$WORK/o2" 2>&1 &
 rst_pid=$!
-if ! wait_for "$WORK/r2"; then fail "graceful-restart never reached s6-svc -d"; fi
+if ! wait_for "$WORK/r2"; then fail "graceful-restart never reached the supervised stop wait"; fi
 assert_rc 75 probe_free "concurrent acquire is busy while graceful-restart holds the lock"
 : > "$WORK/g2"
 wait "$rst_pid"; rc=$?
@@ -226,7 +234,7 @@ assert_contains "$out" "lock parent unavailable" "abort names the lifecycle fail
 assert_file_not_contains "$WORK/s6.log" "-d" "nothing mutated when the lock cannot open"
 
 # ===========================================================================
-# 7. helper genuinely absent (feature off): controller behaves as before
+# 7. missing lifecycle helper fails closed
 # ===========================================================================
 mkdir -p "$WORK/emptylib"
 rm -f "$LOCK"   # earlier cases legitimately created it; a fresh acquire would recreate
@@ -234,8 +242,8 @@ rm -f "$LOCK"   # earlier cases legitimately created it; a fresh acquire would r
 R="$WORK/r7" G="$WORK/g7" CUR_LIBDIR="$WORK/emptylib"
 out="$(run_stop "$@" 2>&1)"; rc=$?
 reset_knobs
-assert_eq "$rc" 0 "controller runs when the helper is not installed"
-assert_contains "$out" "server service stopped" "controller did its job unlocked"
+assert_ne "$rc" 0 "controller refuses to run when the lifecycle helper is missing"
+assert_contains "$out" "palwarden-lifecycle-bash" "missing dependency is named"
 assert_path_absent "$LOCK" "no lock file taken with the helper absent"
 
 assert_report

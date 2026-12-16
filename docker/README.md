@@ -43,10 +43,12 @@ page switch scheduled backups off and on with nothing to restart. It runs as roo
 because `/opt/palworld/backups` is root-owned and the tool reads the whole world
 tree. `BACKUP_TICK_SECONDS` (default 900) is the tick, not the backup interval.
 
-The server binary is supervised directly, with the service's **`down-signal` set
-to SIGINT** — so stop/restart (and container shutdown) tell Palworld to save its
-world. A container-native
-`palworld-graceful-restart` brings the service down (SIGINT save) and back up.
+The game is supervised directly by s6. Game-only `palworld-graceful-stop` and
+`palworld-graceful-restart` save over local REST and request a timed shutdown
+(default notice: 30 seconds). They skip the countdown when the game is already
+asleep and use SIGINT if REST is unavailable before requesting shutdown. See
+[graceful stop and restart](../docs/tools.md#palworld-graceful-stop) for limits
+and failure behavior. Stopping the **container** is a separate path below.
 
 ### Graceful shutdown (saves the world)
 
@@ -190,7 +192,7 @@ is the address the page was served from. Prefer a tunnel or a TLS proxy where
 possible — plain HTTP + one password on a public address is its own risk.
 
 There are two secrets in that file. `WEBUI_PASSWORD` gets you the page;
-`WEBUI_TOKEN` is the second factor every *mutating* request must send in the
+`WEBUI_TOKEN` is a CSRF safeguard every *mutating* request must send in the
 `X-Palwarden-Token` header (the editor's Save buttons prompt for it once per
 tab). Basic auth alone is refused with `403` on mutations by design.
 

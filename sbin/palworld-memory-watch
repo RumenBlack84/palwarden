@@ -103,5 +103,5 @@ else
 fi
 
 echo "Memory watchdog threshold crossed: ${reason}. Threshold ${THRESHOLD}%; restarting."
-palworld_notify warning "memory watchdog threshold crossed: ${reason}; initiating graceful restart with ${WAIT_SECONDS}s notice. ${detail}"
+palworld_notify warning "memory watchdog threshold crossed: ${reason}; initiating graceful restart (requests ${WAIT_SECONDS}s notice when REST is available). ${detail}"
 flock -n "$LOCK_FILE" "$RESTART_BIN" --wait "$WAIT_SECONDS" --message "$MESSAGE"

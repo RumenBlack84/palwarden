@@ -5,7 +5,7 @@
 # Test fixture: a minimal stand-in for the Palworld REST API. Requires HTTP Basic
 # auth (admin:$PALWORLD_STUB_PW, default "not-a-real-admin-password") and answers /v1/api/metrics
 # and /v1/api/info, so the tooling can be exercised without a real server.
-import base64, json, os
+import base64, json, os, subprocess, threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PW = os.environ.get("PALWORLD_STUB_PW", "not-a-real-admin-password")
@@ -49,6 +49,24 @@ class H(BaseHTTPRequestHandler):
 
     def log_message(self, *a):
         pass
+
+    def do_POST(self):
+        # Only embedded integration fixtures opt into controlling their own fake game.
+        if os.environ.get("PALWORLD_STUB_CONTROL") != "1" or not self._auth_ok():
+            self.send_error(403)
+            return
+        data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path not in {"/v1/api/save", "/v1/api/shutdown"}:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+        if self.path == "/v1/api/shutdown":
+            threading.Timer(data["waittime"], subprocess.run,
+                            args=(["/command/s6-svc", "-i", "/run/service/palworld-server"],),
+                            kwargs={"check": True}).start()
 
 print("stub Palworld REST API on :8212", flush=True)
 HTTPServer(("0.0.0.0", 8212), H).serve_forever()
