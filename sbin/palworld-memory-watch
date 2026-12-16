@@ -10,7 +10,7 @@
 #     /proc/meminfo still reports the host's RAM, so judging against the host
 #     makes the watchdog useless (a server filling a 512 MiB limit is ~1.5% of a
 #     32 GiB host). When a limit is present we compare cgroup usage against it.
-#   * On bare metal (or a container with no limit) the host's memory is the
+#   * For a container with no limit the host's memory is the
 #     ceiling, and the service's own cgroup is checked too, so a leaking server is
 #     caught before it drags the whole box down.
 set -euo pipefail

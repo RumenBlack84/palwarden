@@ -47,7 +47,6 @@ import fcntl
 import json
 import os
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -88,8 +87,7 @@ STATE_ENV = "PALWARDEN_LIFECYCLE_STATE_DIR"
 # palwarden-ops volume next to the ops config and cooldown file, because an
 # "unsafe/active" marker is the one piece of state whose loss has safety
 # meaning (it must survive in-container restarts).  Both dirs are
-# pre-created: /run by the OS, /var/lib/palwarden-ops by install.sh and the
-# image.
+# pre-created: /run by s6-overlay, /var/lib/palwarden-ops by the image.
 DEFAULT_LOCK_PATH = "/run/palworld-lifecycle.lock"
 DEFAULT_STATE_DIR = "/var/lib/palwarden-ops/lifecycle"
 STATE_FILENAME = "state.json"
@@ -629,18 +627,11 @@ def _s6_service_dir(service=None):
 def service_state(service=None):
     """Classify the game service into one of SERVICE_STATES.
 
-    Container branch (PALWARDEN_CONTAINER=1) reads s6's machine-readable
-    actual state (s6-svstat) AND the wanted-down marker file (``<svcdir>/down``
-    — MEASURED on s6-overlay v3 that s6-svc maintains NO such file, so every
-    container stop path in this repo creates it and every start path removes
-    it; see lib/palwarden-lifecycle-bash).  Wanted state is never inferred
-    from process absence.  The bare-metal branch asks systemd (is-active +
-    is-enabled).  Anything unresolvable is "unknown"/"no-supervisor", which
-    callers must treat as refuse, never as eligible.
+    Read s6 actual state and the explicit wanted-down marker. Process
+    absence alone never establishes that a wake is safe. Unknown supervision
+    is classified as "unknown" or "no-supervisor" rather than eligible.
     """
-    if os.environ.get("PALWARDEN_CONTAINER"):
-        return _service_state_s6(_s6_service_dir(service))
-    return _service_state_systemd(service)
+    return _service_state_s6(_s6_service_dir(service))
 
 
 def _service_state_s6(svcdir):
@@ -661,35 +652,6 @@ def _service_state_s6(svcdir):
             return "starting"
         return "stopping" if wanted_down else "running"
     return "stopped" if wanted_down else "crash-backoff"
-
-
-def _service_state_systemd(service=None):
-    svc_bin = os.environ.get("PALWARDEN_SYSTEMCTL_BIN") or "systemctl"
-    if shutil.which(svc_bin) is None:
-        return "no-supervisor"
-    svc = service or DEFAULT_SERVICE
-    try:
-        r = subprocess.run([svc_bin, "is-active", svc],
-                           capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-    state = (r.stdout or "").strip()
-    if state == "active":
-        return "running"
-    if state in ("activating", "reloading"):
-        return "starting"
-    if state == "deactivating":
-        return "stopping"
-    if state != "inactive":
-        return "unknown"
-    try:
-        r = subprocess.run([svc_bin, "is-enabled", svc],
-                           capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
-    # An enabled unit that is merely inactive still WANTS to be up (crash
-    # auto-restart pending): starting it is the supervisor's job, not ours.
-    return "stopped" if (r.stdout or "").strip() == "disabled" else "crash-backoff"
 
 
 def cooldown_path():
@@ -1204,13 +1166,8 @@ def acknowledge_maintenance(confirm=False, timeout=5.0):
     except LifecycleError as e:
         sys.stderr.write("palwarden_lifecycle: %s\n" % e)
         return EX_DATAERR
-    # F7 (review follow-up): "is-active == inactive" alone is not proof the
-    # operator got the server back down — an enabled unit in systemd crash
-    # backoff also reports inactive while the supervisor still wants the game
-    # up.  Acknowledgement requires the CONFIRMED wanted-down state from
-    # service_state() (systemd: inactive + disabled; s6: down + wanted-down
-    # marker).  This path only ever reads supervisor state; it never starts
-    # the game.
+    # A game in crash backoff is not deliberately stopped. Require both an s6
+    # down state and the wanted-down marker. This never starts the game.
     service = os.environ.get("PALWARDEN_LIFECYCLE_SERVICE") or DEFAULT_SERVICE
     state = service_state(service)
     try:

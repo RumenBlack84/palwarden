@@ -85,11 +85,11 @@ ENV PATH="/command:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # the shared modules, but Debian's python3 does NOT search it by default — so
 # `python3 -m palwarden_ops` / `-m palwarden_lifecycle` (the entrypoint's seed
 # and runtime-init path) need it on PYTHONPATH. The sbin scripts also insert it
-# themselves, which is what makes bare-metal installs (no PYTHONPATH) work.
+# themselves for direct invocations.
 ENV PYTHONPATH=/usr/local/lib
 
 # PALWARDEN_OPS_FILE: the idle/knock ops file lives on the dedicated
-# palwarden-ops volume, not the bare-metal default /etc/palworld (the writable
+# palwarden-ops volume, not /etc/palworld (the writable
 # layer dies on a recreate — same lesson as backup.env). The cooldown file
 # defaults beside it. See spec §7.1; compose.yaml repeats it for explicitness.
 ENV SteamAppId=2394010 \
@@ -98,7 +98,6 @@ ENV SteamAppId=2394010 \
     LD_LIBRARY_PATH=/opt/palworld/server/linux64:/opt/palworld/server/Pal/Binaries/Linux \
     PALWARDEN_MODE=embedded \
     UPDATE_ON_START=true \
-    PALWARDEN_CONTAINER=1 \
     PALWORLD_USER=steam \
     PALWORLD_GROUP=steam \
     MEMORY_THRESHOLD=85 \
@@ -135,10 +134,10 @@ COPY docker/s6-rc.d/ /etc/s6-overlay/s6-rc.d/
 
 # Make our scripts executable, and pre-create the server/save/state trees owned
 # by `steam` so freshly-mounted named volumes inherit the right ownership (see
-# runbook §11 — we never recursively chown a mounted volume at runtime).
+# runbook §3 — we never recursively chown a mounted volume at runtime).
 # Both name prefixes are globbed: `palworld-*` alone missed `palwarden-jobd`,
 # whose executable bit then depended entirely on the git mode of the copied file.
-# Two ownership groups, on purpose (install.sh makes the same split):
+# Two ownership groups, on purpose:
 #   * steam-owned — trees an unprivileged process must write: the game's config
 #     dir, the web root, and config-backups (palworld-engine-config's rollback
 #     sources, which the web UI is expected to be able to manage).

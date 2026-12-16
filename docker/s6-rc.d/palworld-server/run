@@ -9,8 +9,7 @@
 # steamclient.so and chmod'ing the binary — is done once in the entrypoint
 # bootstrap). Supervising the binary directly means s6 can deliver the stop
 # signal to the actual process. The service's `down-signal` is SIGINT, which is
-# how Palworld saves its world on shutdown/restart (matching KillSignal=SIGINT
-# from the systemd unit).
+# how Palworld saves its world on shutdown/restart.
 cd /opt/palworld/server || exit 1
 exec s6-setuidgid steam ./Pal/Binaries/Linux/PalServer-Linux-Shipping Pal \
   -useperfthreads \

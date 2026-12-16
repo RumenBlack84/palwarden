@@ -6,14 +6,13 @@
 `docs/backlog.md` item 8: correlate crashes/restarts with FPS drops and config
 changes, and feed the daily health report.
 
-Neither platform gives us this for free — systemd's `NRestarts` resets with the
-unit and s6 keeps no counter at all — so we observe it instead: each `sample`
+s6 does not expose a cumulative restart count, so each `sample`
 compares the service's state and main PID against the previous sample and records
 an event marker when they change. Markers land in the same telemetry DB as FPS
 samples, so restarts show up on the FPS graphs alongside config applies and
 updates, which is the point.
 
-    palworld-service-events sample                # run periodically (timer/s6)
+    palworld-service-events sample                # run periodically (s6)
     palworld-service-events summary --since 24h   # human or --json
 
 A restart is classed **planned** when we asked for one (a restart-category marker

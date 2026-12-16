@@ -35,7 +35,7 @@ import traceback
 from pathlib import Path
 
 # Mirror how palworld-health-report locates palworld-fps: prepend the
-# bare-metal lib dir and the repo's lib/ so `palwarden_jobs` resolves in both
+# installed lib dir and the repo's lib/ so `palwarden_jobs` resolves in both
 # installed and dev-checkout layouts (tests set PYTHONPATH instead).
 sys.path.insert(0, "/usr/local/lib")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -64,8 +64,7 @@ SCHEDULE_ENV = Path(os.environ.get("PALWORLD_BACKUP_SCHEDULE", "/etc/palworld/ba
 # UI-saved PalWorldSettings values, written by settings_save and applied *after*
 # settings.env by palworld-config-apply-env — same variable that script reads, so
 # one override moves the writer and the reader together. Like the backup schedule,
-# the compose file points this at the palwarden-state volume; the bare-metal
-# default under /etc/palworld is genuinely persistent on a real host.
+# Compose points this at the palwarden-state volume to survive recreation.
 SETTINGS_OVERRIDES = Path(os.environ.get(
     "PALWORLD_SETTINGS_OVERRIDES", "/etc/palworld/settings-overrides.env"))
 # The live game config: settings_save validates every requested key and value
@@ -749,8 +748,7 @@ def write_engine_env(settings: dict[str, str]) -> None:
     directory, rename it into place, then re-read and re-parse it to confirm
     the result is sane before declaring success.
     """
-    # 0755 to match how /etc/palworld is created elsewhere (install.sh's
-    # `install -d -m 0755`); engine.env is tuning, not a secret.
+    # 0755 to match /etc/palworld; engine.env is tuning, not a secret.
     ENGINE_ENV.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
     # Same reader palworld-engine-config uses, so "what is currently managed"
     # means exactly what apply would see (unknown keys are not ours to keep).
@@ -963,20 +961,8 @@ def write_backup_schedule(settings: dict[str, str]) -> None:
 # files that unprivileged fps-samples could then not write, but SQLite's
 # robustFchown() (os_unix.c) chowns both side files to the *database's* owner when
 # it is running as root, precisely so the original owner keeps working — measured,
-# then confirmed in the source. Dropping privilege instead *created* a bare-metal
-# failure: palworld-fps-sample.service has no User=, so root created
-# /var/lib/palworld/metrics.sqlite3 on first use and a `mark` dropped to the
-# service account then died on every write with "attempt to write a readonly
-# database" (every connect() runs PRAGMA journal_mode=WAL, which is a write).
-#
-# Half of that condition is now gone: install.sh pre-creates the DB owned by the
-# service account, exactly as the container entrypoint already did, because the
-# *unprivileged* side needed it — palwarden-webui runs as $SVC_USER and its
-# /api/fps, /api/events, /api/service-events and /api/health all open the same DB.
-# A root-created DB degraded three read endpoints on every fresh bare-metal
-# install. The other half stands: palworld-fps-sample.service still has no `User=`,
-# so root remains a legitimate writer, and robustFchown is what keeps the two
-# compatible. Re-introducing drop_priv would still need that unit changed first.
+# then confirmed in the source. The entrypoint pre-creates the DB owned by the
+# service account so the unprivileged sampler and web UI can open it safely.
 #
 # Ownership of an action's *outputs* is the individual tool's job, done on the
 # descriptor it wrote — see palworld-config-pretty's fchown. It is deliberately
@@ -1040,7 +1026,7 @@ def _argv_graceful_restart(params: dict) -> list[list[str]]:
         # of options, so a flag-shaped message ("--force") is safe here purely
         # because of what the targets do with it — not because of anything jobd
         # can add. Current chain: palworld-graceful-restart →
-        # palworld-graceful-stop → palworld-api-stop → palworld-api, every hop
+        # the lifecycle helper invokes the embedded service supervisor; each hop
         # bash positionals, and the message itself ends up in an environment
         # variable consumed by json.dumps. No argparse, no shell interpolation.
         # That is a property of today's targets, not an invariant: if any of them
@@ -2342,7 +2328,7 @@ def main(argv: list[str] | None = None) -> int:
         jobs.prune()
         return 0
 
-    # Daemon mode is *the runtime* (systemd unit / s6 service): rotate the
+    # Daemon mode is the supervised runtime: rotate the
     # lifecycle generation before draining anything, so a wake admitted by a
     # previous runtime cannot survive into this one (spec §4.4 — the queue
     # lives on a persistent volume, the old generation must not). --once and

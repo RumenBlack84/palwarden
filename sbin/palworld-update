@@ -36,7 +36,7 @@ INSTALL_DIR="${PALWORLD_INSTALL_DIR:-/opt/palworld/server}"
 MANIFEST="$INSTALL_DIR/steamapps/appmanifest_${APP_ID}.acf"
 STEAMCMD="${PALWORLD_STEAMCMD:-/usr/games/steamcmd}"
 # Command prefix used to run SteamCMD as the unprivileged service account.
-# Bare metal: `sudo -u palworld`; container overrides to `s6-setuidgid steam`.
+# The image sets the privilege-drop command to `s6-setuidgid steam`.
 DROP_PRIV="${PALWORLD_DROP_PRIV-sudo -u palworld}"
 SERVICE=palworld.service
 WAIT_SECONDS=300
@@ -119,7 +119,7 @@ if systemctl is-active --quiet "$SERVICE"; then
   if ss -H -lntp | grep -q ':8212'; then
     /usr/local/sbin/palworld-graceful-stop --wait "$WAIT_SECONDS" --message "$NOTICE_MESSAGE"
   else
-    palworld_notify warning "REST API not available; stopping ${SERVICE} through systemd before update."
+    palworld_notify warning "REST API not available; stopping ${SERVICE} through s6 before update."
     systemctl stop "$SERVICE"
   fi
 fi

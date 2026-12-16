@@ -82,7 +82,7 @@ def _allowed_owner_uids() -> set[int]:
     directory (the web process). An earlier version *assumed* that and skipped
     the check, reasoning that the directory is owner-only — which is not sound
     two ways. The web user owns the directory and can `chmod 0777` it (the 0700 is
-    applied once, by install.sh or the container entrypoint; _write's mkdir is a
+    applied once, by the container entrypoint; _write's mkdir is a
     no-op on an existing directory), after which a third account can create files
     here; and `link(2)`/`symlink(2)` introduce a foreign owner with no chown at
     all. So the owner is validated, not trusted.

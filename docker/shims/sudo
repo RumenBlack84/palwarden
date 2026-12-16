@@ -5,7 +5,7 @@
 # Passthrough `sudo` for the palwarden container, installed ONLY in the image
 # (ahead of any real sudo on PATH). The container's workloads already run as the
 # user that owns their files, so privilege elevation is unnecessary; this simply
-# strips sudo's options and execs the command. On bare metal, real sudo is used.
+# strips sudo's options and execs the command.
 set -u
 
 while [[ $# -gt 0 ]]; do

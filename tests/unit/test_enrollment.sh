@@ -45,7 +45,7 @@ trap 'rm -rf "$WORK"' EXIT
 LOCK="$WORK/lifecycle.lock"
 
 # --- stubs -------------------------------------------------------------------
-mkdir -p "$WORK/bin" "$WORK/svc"
+mkdir -p "$WORK/bin" "$WORK/svc/palworld-server"
 # s6-svc: logs its argv, and blocks between READY and GO whenever -d is in the
 # argv AND a GO file was configured for this call. Without GO configured the
 # stub never blocks — a forgotten knob must fail an assertion, not the suite.
@@ -117,14 +117,16 @@ R="" G="" CUR_LOCK="$LOCK" CUR_LIBDIR=""
 # Short lifecycle timeout everywhere: a busy lock must surface as a fast 75,
 # not a 600-second wait on the production default.
 run_stop() {
-  PALWARDEN_CONTAINER=1 PATH="$WORK/bin:$PATH" S6_LOG="$WORK/s6.log" \
+  PATH="$WORK/bin:$PATH" S6_LOG="$WORK/s6.log" \
+  PALWARDEN_S6_SVC_DIR="$WORK/svc" \
   S6_DOWN_READY="$R" S6_GO="$G" \
   PALWARDEN_LIB_DIR="$CUR_LIBDIR" \
   PALWARDEN_LIFECYCLE_LOCK="$CUR_LOCK" PALWARDEN_LIFECYCLE_TIMEOUT=1 \
     bash "$STOP" "$@"
 }
 run_restart() {
-  PALWARDEN_CONTAINER=1 PATH="$WORK/bin:$PATH" S6_LOG="$WORK/s6.log" \
+  PATH="$WORK/bin:$PATH" S6_LOG="$WORK/s6.log" \
+  PALWARDEN_S6_SVC_DIR="$WORK/svc" \
   S6_DOWN_READY="$R" S6_GO="$G" \
   PALWARDEN_LIFECYCLE_LOCK="$CUR_LOCK" PALWARDEN_LIFECYCLE_TIMEOUT=1 \
   PALWORLD_API_BIN="$WORK/bin/palworld-api" \
@@ -173,7 +175,7 @@ reset_knobs
 # ===========================================================================
 : > "$WORK/s6.log"   # fresh log: "never mutated" must mean since THIS run
 out="$(env PALWARDEN_LIFECYCLE_LOCK_FD=9 \
-       PALWARDEN_CONTAINER=1 PATH="$WORK/bin:$PATH" S6_LOG="$WORK/s6.log" \
+       PATH="$WORK/bin:$PATH" S6_LOG="$WORK/s6.log" \
        PALWARDEN_LIFECYCLE_LOCK="$LOCK" PALWARDEN_LIFECYCLE_TIMEOUT=1 \
        bash "$STOP" 2>&1)"; rc=$?
 assert_ne "$rc" 0 "forged FD_ENV does not let the controller run"

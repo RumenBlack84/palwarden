@@ -32,12 +32,14 @@
 set -u
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/../lib/assert.sh"
+source "$DIR/../lib/restore-fixture.sh"
 LIB="$DIR/../../lib"
 SBIN_REAL="$DIR/../../sbin"
 RESTORE="$SBIN_REAL/palworld-restore"
 DOCS="$DIR/../../docs"
 
-WORK="$(mktemp -d)"
+umask 022
+WORK="$(restore_fixture_work)" || exit 1
 export PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/lifecycle-state"
 trap 'chmod -R u+rwX "$WORK" 2>/dev/null; rm -rf "$WORK"' EXIT
 
@@ -1202,10 +1204,14 @@ assert_eq "$(cat "$SAVED/SaveGames/old.sav")" "PREVIOUS" "the world is untouched
 reset_all
 populate_world
 stage
-STICKY_SCRATCH="$(mktemp -d)/scratch"
+STICKY_PARENT="$WORK/sticky-parent"
+mkdir -p "$STICKY_PARENT"
+chmod 1777 "$STICKY_PARENT"
+STICKY_SCRATCH="$STICKY_PARENT/scratch"
 out="$(SCRATCH_OVERRIDE="$STICKY_SCRATCH" run --restore "$NAME" 2>&1)"
-assert_not_contains "$out" "writable by other accounts" \
-  "a sticky parent is not treated as writable by others"
+assert_eq "$?" "0" "restore succeeds under a sticky world-writable parent (output: $out)"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt" 2>/dev/null)" "GOOD" \
+  "the archive reached the live world under the sticky test setup"
 
 # ===========================================================================
 # PROPERTY 1b: the *destination* is pinned too, not just the archive
@@ -1384,13 +1390,28 @@ assert_not_contains "$out" "from earlier restores" \
 # ===========================================================================
 # Asserted on a *secondary* group: the primary group is what files get at
 # creation, so asserting on it would pass whether or not the chown ran at all.
-sec_group=""
-primary="$(id -gn)"
-for g in $(id -Gn); do
-  if [ "$g" != "$primary" ]; then sec_group="$g"; break; fi
+sec_group="" sec_gid=""
+primary="$(id -g)"
+gid_is_mapped() {
+  local gid="$1" first _ count
+  while read -r first _ count; do
+    if (( gid >= first && gid - first < count )); then
+      return 0
+    fi
+  done < /proc/self/gid_map
+  return 1
+}
+for gid in $(id -G); do
+  [ "$gid" != "$primary" ] || continue
+  # In a single-GID user namespace, id can display unmapped supplementary
+  # groups as the overflow GID. It is not a usable target for chown.
+  gid_is_mapped "$gid" || continue
+  group_record="$(getent group "$gid")" || continue
+  sec_group="${group_record%%:*}" sec_gid="$gid"
+  break
 done
 if [ -z "$sec_group" ]; then
-  echo "  (note: $OWNER_USER has only one group; skipping the ownership check)"
+  echo "  (skipping secondary-group ownership: $OWNER_USER has no named, mapped secondary group)"
 else
   reset_all
   populate_world
@@ -1399,10 +1420,10 @@ else
   out="$(run --restore "$NAME" --startup-timeout 5 2>&1)"; rc=$?
   OWNER_GROUP="$(id -gn)"
   assert_eq "$rc" "0" "the restore succeeds while chowning to a secondary group (output: $out)"
-  assert_eq "$(stat -c %G "$SAVED")" "$sec_group" "the restored tree's root is chowned"
-  assert_eq "$(stat -c %G "$SAVED/SaveGames/marker.txt")" "$sec_group" "a restored file is chowned"
-  assert_eq "$(stat -c %G "$SAVED/SaveGames/0")" "$sec_group" "a restored subdirectory is chowned"
-  assert_eq "$(stat -c %G "$SAVED/SaveGames/0/Level.sav")" "$sec_group" "a nested restored file is chowned"
+  assert_eq "$(stat -c %g "$SAVED")" "$sec_gid" "the restored tree's root is chowned"
+  assert_eq "$(stat -c %g "$SAVED/SaveGames/marker.txt")" "$sec_gid" "a restored file is chowned"
+  assert_eq "$(stat -c %g "$SAVED/SaveGames/0")" "$sec_gid" "a restored subdirectory is chowned"
+  assert_eq "$(stat -c %g "$SAVED/SaveGames/0/Level.sav")" "$sec_gid" "a nested restored file is chowned"
 fi
 
 # An unresolvable account warns and does not abort: a world owned by root is

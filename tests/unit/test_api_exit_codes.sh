@@ -146,19 +146,6 @@ else
   fail "stdout is NOT pure JSON — the strict §5.1 parser would reject it: $out"
 fi
 
-# --- and the callers that depend on these codes still say so -------------------
-# Both branches of the readiness wait, so the bare-metal one cannot quietly lose the
-# check again: it polled to the deadline on a REST API that was merely disabled.
-sed -n '/PALWARDEN_CONTAINER/,/^fi$/p' \
-  "$DIR/../../sbin/palworld-graceful-restart" > "$WORK/container-branch.txt"
-assert_file_contains "$WORK/container-branch.txt" "-eq 2" \
-  "the container readiness wait still stops on exit 2"
-# The bare-metal loop lives after that block; take the rest of the file.
-sed -n '/# Wait for API readiness/,$p' \
-  "$DIR/../../sbin/palworld-graceful-restart" > "$WORK/metal-branch.txt"
-assert_file_contains "$WORK/metal-branch.txt" "api_rc == 2" \
-  "the bare-metal readiness wait stops on exit 2 too"
-assert_file_contains "$WORK/metal-branch.txt" "REST API not configured" \
-  "...and says that is why it did not wait"
-
+# Restart's handling of exit 2 is exercised with the s6 fixture in
+# test_memory_watch.sh (including a bound on the elapsed time).
 assert_report

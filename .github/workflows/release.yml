@@ -6,11 +6,8 @@
 #      (add it on master before tagging; GitHub's auto-generated release
 #      notes are produced separately in the release job),
 #   2. runs the full unit + docker integration suite,
-#   3. builds the deb/rpm/arch packages from packaging/nfpm.yaml and
-#      install-tests each one in a fresh container of its native distro,
-#   4. builds the docker image and pushes it to GHCR,
-#   5. only if ALL of that passed, cuts a GitHub release named after the tag
-#      with the three packages attached.
+#   3. builds the Docker image and pushes it to GHCR,
+#   4. creates a GitHub release after the tests and image publication pass.
 name: Release
 
 on:
@@ -18,12 +15,7 @@ on:
     tags: ['v*.*.*']
 
 permissions:
-  contents: write
-  packages: write
-
-env:
-  NFPM_VERSION: 2.47.0
-  NFPM_SHA256: 0660ca602b2d2d2ae4781a06c692b3eeb9d437ffea05b831d76e41f4a3188783
+  contents: read
 
 jobs:
   tests:
@@ -52,66 +44,12 @@ jobs:
           export TMPDIR
           ./tests/run.sh --integration
 
-  packages:
-    name: Build + install-test packages
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Derive version from tag
-        run: |
-          # The tag is the single source of the version: v1.2.3 -> 1.2.3.
-          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
-
-      - name: Install nfpm (pinned + checksummed)
-        run: |
-          curl -sSfL -o nfpm.tgz \
-            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_x86_64.tar.gz"
-          echo "${NFPM_SHA256}  nfpm.tgz" | sha256sum -c -
-          tar xzf nfpm.tgz nfpm && sudo mv nfpm /usr/local/bin/nfpm && rm nfpm.tgz
-
-      - name: Build deb, rpm and arch packages
-        run: |
-          mkdir -p dist
-          for p in deb rpm archlinux; do
-            nfpm package -f packaging/nfpm.yaml -p "$p" -t dist/
-          done
-          ls -l dist/
-
-      # Each package is installed with the distro's own tool in a clean
-      # container of the distro it targets, so dependency resolution and the
-      # shared maintainer scripts are exercised for real. assert-install.sh
-      # then checks the payload, the service account, and the generated
-      # credentials, and compiles the python tools under that distro's python3.
-      - name: 'Install test: deb on ubuntu:24.04'
-        run: |
-          docker run --rm -v "$PWD:/src:ro" ubuntu:24.04 sh -ec '
-            apt-get update -q
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -q /src/dist/palwarden_*.deb
-            /src/packaging/tests/assert-install.sh'
-
-      - name: 'Install test: rpm on fedora:41'
-        run: |
-          docker run --rm -v "$PWD:/src:ro" fedora:41 sh -ec '
-            dnf install -y -q /src/dist/palwarden-*.noarch.rpm
-            /src/packaging/tests/assert-install.sh'
-
-      - name: 'Install test: arch package on archlinux:base'
-        run: |
-          docker run --rm -v "$PWD:/src:ro" archlinux:base sh -ec '
-            pacman -Sy --noconfirm >/dev/null
-            pacman -U --noconfirm /src/dist/palwarden-*.pkg.tar.zst
-            /src/packaging/tests/assert-install.sh'
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: packages
-          path: dist/
-          if-no-files-found: error
-
   docker:
     name: Build + push docker image
-    needs: [tests, packages]
+    needs: tests
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -133,21 +71,17 @@ jobs:
 
   release:
     name: Cut GitHub release
-    # The gate the whole pipeline exists for: no release unless the test
-    # suite, all three install tests, and the image build all passed.
-    needs: [tests, packages, docker]
+    needs: [tests, docker]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: packages
-          path: dist/
       - name: Create release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* \
+          gh release create "$GITHUB_REF_NAME" \
             --title "palwarden $GITHUB_REF_NAME" \
             --generate-notes \
             --verify-tag

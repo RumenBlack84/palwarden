@@ -122,8 +122,9 @@ printf '#!/usr/bin/env bash\nexit 2\n' > "$WORK/bin/api-unconfigured"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$WORK/bin/api-ready"
 chmod +x "$WORK/bin/api-unconfigured" "$WORK/bin/api-ready"
 
+mkdir -p "$WORK/service/palworld-server"
 run_restart() {
-  PATH="$WORK/bin:$PATH" PALWARDEN_CONTAINER=1 \
+  PATH="$WORK/bin:$PATH" \
   PALWARDEN_S6_SVC_DIR="$WORK/service" PALWORLD_API_BIN="$1" \
   PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     timeout 20 bash "$RESTART" --startup-timeout 15

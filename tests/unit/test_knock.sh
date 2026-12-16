@@ -21,7 +21,7 @@ mkdir -p "$WORK/bin" "$WORK/svc/palworld-server" "$WORK/state"
 # s6-svstat answers from a state file: up / down / fail.
 cat > "$WORK/bin/s6-svstat" <<EOF
 #!/usr/bin/env bash
-sf="$WORK/svc/palworld-server/svstat"
+sf="\$1/svstat"
 case "\$(cat "\$sf" 2>/dev/null)" in
   up)   echo "up (pid 4242 pgid 4242) 100 seconds"; exit 0 ;;
   starting) echo "up (no pid) 0 seconds"; exit 0 ;;
@@ -115,7 +115,6 @@ make_ops true "synthetic-token-DO-NOT-LEAK"
 
 wake() { # wake [args...]
   env -i PATH="$WORK/bin:/usr/bin:/bin" HOME="$HOME" \
-    PALWARDEN_CONTAINER=1 \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/state" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \
@@ -129,7 +128,6 @@ wake() { # wake [args...]
 }
 lc_env() { # env prefix for direct module probes
   env -i PATH="$WORK/bin:/usr/bin:/bin" HOME="$HOME" \
-    PALWARDEN_CONTAINER=1 \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/state" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \
@@ -182,25 +180,25 @@ assert_eq "$(probe_state)" "unknown" "s6: a failed state query is unknown, never
 rm -f "$WORK/svc/palworld-server/down"
 echo down > "$WORK/svc/palworld-server/svstat"
 
-# --- portable systemd branch (bare metal) --------------------------------------
-probe_state_systemd() {
+# Docker-only state detection: even a host-shaped systemctl reporting a
+# running game must not override s6 state, or turn missing supervision into up.
+probe_without_container_flag() {
   env -i PATH="$WORK/bin:/usr/bin:/bin" HOME="$HOME" \
-    PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
+    PALWARDEN_S6_SVC_DIR="$1" \
     PALWARDEN_SYSTEMCTL_BIN="$WORK/bin/systemctl" \
     PYTHONPATH="$ROOT/lib" \
     python3 -c 'import palwarden_lifecycle as lc; print(lc.service_state())'
 }
-rm -f "$WORK/unit.disabled"
-assert_eq "$(probe_state_systemd)" "crash-backoff" "systemd: inactive + enabled is crash-backoff (unit wants up)"
-touch "$WORK/unit.disabled"
-assert_eq "$(probe_state_systemd)" "stopped" "systemd: inactive + disabled is stopped/wanted-down"
-echo up > "$WORK/svc/palworld-server/svstat"
-assert_eq "$(probe_state_systemd)" "running" "systemd: active is running"
-echo fail > "$WORK/svc/palworld-server/svstat"
-rm -f "$WORK/unit.disabled"
-mv "$WORK/bin/systemctl" "$WORK/bin/systemctl.hidden"
-assert_eq "$(probe_state_systemd)" "no-supervisor" "systemd: missing systemctl is no-supervisor"
-mv "$WORK/bin/systemctl.hidden" "$WORK/bin/systemctl"
+mkdir -p "$WORK/other-svc/palworld-server"
+printf 'down\n' > "$WORK/other-svc/palworld-server/svstat"
+touch "$WORK/other-svc/palworld-server/down"
+echo up > "$WORK/svc/palworld-server/svstat"  # the systemctl stub reads this one
+: > "$WORK/systemctl.log"
+assert_eq "$(probe_without_container_flag "$WORK/other-svc")" "stopped" \
+  "s6 wanted-down wins over host systemctl without a container flag"
+assert_eq "$(probe_without_container_flag "$WORK/missing-svc")" "no-supervisor" \
+  "a host systemctl cannot substitute for a missing s6 supervisor"
+assert_eq "$(<"$WORK/systemctl.log")" "" "state detection never invokes systemctl"
 echo down > "$WORK/svc/palworld-server/svstat"
 
 # ==============================================================================
@@ -462,7 +460,6 @@ daemon_log() { cat "$WORK/daemon.log" 2>/dev/null || true; }
 starts_count() { local c; c="$(grep -c '^start ' "$WORK/systemctl.log" 2>/dev/null || true)"; echo "${c:-0}"; }
 knock_daemon() { # start the daemon; records its PID in $DAEMON
   env -i PATH="$WORK/bin:/usr/bin:/bin" HOME="$HOME" \
-    PALWARDEN_CONTAINER=1 \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/state" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \

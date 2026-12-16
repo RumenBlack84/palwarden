@@ -5,8 +5,7 @@
 # Minimal systemctl -> s6 adapter, installed ONLY in the palwarden container
 # (ahead of any real systemctl on PATH). It implements the small subset of
 # systemctl the tooling scripts actually call, translating to s6 supervision and
-# cgroup v2 reads, so those scripts run unchanged in the container. On bare metal
-# this shim is not installed and the real systemctl is used.
+# cgroup v2 reads. It never calls a host service manager.
 set -u
 
 # s6 tools live in /command; ensure they're reachable regardless of caller PATH.

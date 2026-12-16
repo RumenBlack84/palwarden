@@ -33,7 +33,7 @@ SECRET_ENV_RE = re.compile(r"^(\s*(?:ADMIN_PASSWORD|SERVER_PASSWORD|PALWORLD_DIS
 # entirely from an attacker-chosen label, and it holds that directory open across
 # six subprocesses at 30s timeouts each. Seconds of window, not a tight race.
 #
-# It used to be exploitable both ways. install.sh and the Dockerfile created
+# Previously the Dockerfile created
 # /opt/palworld/config-snapshots owned by the unprivileged *web* account, and this
 # module ended with a `chown_tree()` handing each finished snapshot to that
 # account. Predict the directory name, wait for root's mkdir, rename the directory
@@ -47,8 +47,7 @@ SECRET_ENV_RE = re.compile(r"^(\s*(?:ADMIN_PASSWORD|SERVER_PASSWORD|PALWORLD_DIS
 #
 # Both halves are gone, and the class with them:
 #
-#   1. SNAPSHOT_ROOT is root-owned 0755 on both platforms (install.sh,
-#      docker/Dockerfile) and no ownership is handed out at all — chown_tree is
+#   1. SNAPSHOT_ROOT is root-owned 0755 and no ownership is handed out — chown_tree is
 #      deleted, not merely unused. Nothing unprivileged has any business writing
 #      here: every creator is root (jobd, or a hand-run `sudo
 #      palworld-config-snapshot create`), the only unprivileged readers are

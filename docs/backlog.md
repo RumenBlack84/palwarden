@@ -153,7 +153,6 @@ Potential future integrations:
 - backup creation/restoration
 - world save events, if useful and not too noisy
 - manual maintenance windows
-- crash/restart detection from systemd journal
 
 Purpose:
 
@@ -164,8 +163,8 @@ Purpose:
 Implemented in `/usr/local/sbin/palworld-service-events`:
 
 ```bash
-sudo /usr/local/sbin/palworld-service-events sample            # periodic (timer / s6)
-sudo /usr/local/sbin/palworld-service-events summary --since 24h
+docker compose exec palwarden palworld-service-events sample            # periodic (s6)
+docker compose exec palwarden palworld-service-events summary --since 24h
 ```
 
 It samples the service's state and main PID and records a marker when they change,

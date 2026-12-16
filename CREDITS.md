@@ -64,7 +64,7 @@ is passed off as ours.
   `palworld-player-stats`: the game Oodle-compresses saves (`PlM` magic) since
   ~0.6, and ooz is the only open-source decoder. Never bundled in the repo or
   the deb; the Docker image pip-installs it behind `WITH_PLAYER_STATS=true`,
-  bare metal installs it by hand, and everything degrades gracefully without
+  and the stats page degrades gracefully without
   it. GPLv3+ combines cleanly with our AGPL-3.0-or-later.
 - **Provenance caveat, recorded honestly:** ooz is a reverse-engineering of
   RAD/Epic's proprietary Oodle codec. Its author licensed their code GPLv3+,

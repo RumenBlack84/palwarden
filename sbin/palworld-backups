@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Brian Grant
 """Own the *collection* of world-save archives: deletion, retention, and the tick.
 
-Runs as root (a systemd timer, an s6 periodic service, or `palwarden-jobd`'s
+Runs as root (the backup-auto s6 service, or `palwarden-jobd`'s
 backup actions), because the backups directory is root-owned and `palworld-backup`
 needs root to read the world tree and chown what it writes.
 
@@ -30,7 +30,7 @@ of the two:
 
 The schedule lives in a **file** (`PALWORLD_BACKUP_SCHEDULE`), not in a unit, and a
 short fixed tick asks this tool whether a backup is due rather than the supervisor
-deciding. That is what lets one implementation serve systemd and s6, lets the
+deciding. That lets the
 interval be changed from the browser with nothing to reload, and lets a host that
 was powered off back up on the first tick after boot instead of missing a window.
 It is also why a typo in that file must never be fatal: an unparseable value warns
@@ -62,7 +62,7 @@ import time
 from pathlib import Path
 
 # Mirror how palworld-restore and palwarden-jobd locate their shared module:
-# prepend the bare-metal lib dir and the repo's lib/ so `palwarden_archive`
+# prepend the installed lib dir and the repo's lib/ so `palwarden_archive`
 # resolves both in the installed layout and in a dev checkout. The repo path is
 # inserted second so it wins, which is what lets the suite run against the working
 # tree even on a host with palwarden installed.
@@ -545,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Hand-rolled rather than `add_mutually_exclusive_group`, and deliberately so:
     # a strict group over all four would reject `--if-due --prune`, which is the
-    # exact argv the systemd timer and the s6 periodic service run. That would be a
+    # exact argv the backup-auto s6 service runs. That would be a
     # silent no-op on both platforms, discovered only by whoever needed a restore.
     # So the two tick modes compose and the two operator modes stay exclusive with
     # everything. Do not "tidy" this into a single group.

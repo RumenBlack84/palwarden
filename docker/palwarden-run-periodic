@@ -5,7 +5,7 @@
 # palwarden-run-periodic <interval_seconds> <label> <command> [args...]
 #
 # Minimal periodic runner for the container's background jobs: run the command,
-# sleep, repeat. Replaces the systemd timers that drive these on bare metal.
+# sleep, repeat.
 # Intended to be launched by an s6 service (already dropped to the steam user).
 # Command failures are logged, never fatal, so one bad tick doesn't stop the job.
 set -u

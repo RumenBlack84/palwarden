@@ -66,7 +66,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-# Mirror how palwarden-jobd locates palwarden_jobs: prepend the bare-metal lib
+# Mirror how palwarden-jobd locates palwarden_jobs: prepend the installed lib
 # dir and the repo's lib/ so `palwarden_archive` resolves in both the installed
 # layout and a dev checkout (tests set PYTHONPATH instead).
 sys.path.insert(0, "/usr/local/lib")
@@ -88,9 +88,8 @@ BACKUP_DIR = Path(os.environ.get("PALWARDEN_SAVE_BACKUP_DIR", "/opt/palworld/bac
 # suite can point at stubs that log their argv).
 SBIN = Path(os.environ.get("PALWARDEN_SBIN_DIR", "/usr/local/sbin"))
 
-# `systemctl` is not one of ours, so it is not under SBIN — and it deliberately is
-# not branched on PALWARDEN_CONTAINER either: in the container the `systemctl` on
-# PATH is docker/shims/systemctl, which already translates `start`/`is-active` to
+# The `systemctl` on the image PATH is docker/shims/systemctl. It translates
+# `start`/`is-active` to
 # s6. Adding a second translation here would be a second thing to keep in sync
 # with the shim. Overridable only so the suite can stub it.
 SYSTEMCTL = os.environ.get("PALWARDEN_SYSTEMCTL_BIN") or "systemctl"
@@ -106,8 +105,7 @@ SERVICE_UNIT = "palworld.service"
 #
 # **The parent matters as much as the directory does.** `/var/lib/palworld` — the
 # obvious home, next to the uploads directory and the job queue — is created 0755
-# owned by the *service account* by both `install.sh` and
-# `docker/entrypoint.sh`, so a scratch directory under it sits inside a tree the
+# owned by the *service account* by `docker/entrypoint.sh`, so a scratch directory under it sits inside a tree the
 # untrusted web process can write. That is not a theoretical problem: the web
 # account could pre-create the scratch directory itself (`mkdir(exist_ok=True)`
 # succeeds and `fchmod` does not change ownership), or `rename` root's directory
@@ -120,8 +118,7 @@ SCRATCH_DIR = Path(os.environ.get("PALWARDEN_RESTORE_SCRATCH",
                                   "/opt/palworld/restore-scratch"))
 
 # `embedded` (this container runs the game) or `external` (the game runs
-# somewhere else and we only manage it). Unset on bare metal, where systemd
-# answers for the unit locally. `--restore` refuses to run in `external` mode; see
+# somewhere else and we only monitor it). `--restore` refuses to run in `external` mode; see
 # `_require_answerable_service_state`.
 PALWARDEN_MODE = (os.environ.get("PALWARDEN_MODE") or "").strip().lower()
 
@@ -1009,7 +1006,7 @@ def _check_copy_capacity(remaining: Sequence[str], src_fd: int, dst_fd: int,
     """Refuse a cross-mount copy that will not fit. Raises OSError(ENOSPC).
 
     **Why here and not once before the swap.** A `rename` consumes no space at
-    all, so an unconditional precheck would refuse restores on bare metal that
+    all, so an unconditional precheck would refuse some restores that
     would have worked; and the only honest way to know a copy is coming is the
     `EXDEV` the kernel already gave us. Deliberately *not* an `st_dev`
     comparison — two bind mounts off one host filesystem report the same device
@@ -1099,8 +1096,8 @@ def _move_entry(name: str, src_fd: int, dst_fd: int, src_display: Path,
                 dst_display: Path, remaining: Sequence[str] = ()) -> None:
     """Move one top-level entry between two pinned directories.
 
-    `rename` first, through both descriptors: that is what runs on bare metal and
-    in any layout where the two directories share a filesystem — atomic per entry
+    `rename` first, through both descriptors: that is what runs whenever
+    the two directories share a filesystem — atomic per entry
     and free.
 
     **The fallback is not a second strategy, it is an errno.** Where `Pal/Saved` is
@@ -1301,7 +1298,7 @@ def _swap_contents(new_tree: Path, tfd: int, replaced_path: Path) -> Path | None
     `/opt/palworld/server/Pal/Saved` is a mount point in both compose files, and
     `rename(2)` on a mount point is `EBUSY` — measured, errno 16. Moving the
     children works whether the target is a mount point or an ordinary directory, so
-    bare metal and every container shape run the same code. A mount-point detector
+    every container layout runs the same code. A mount-point detector
     with two strategies would put the deployment that matters on the branch the
     suite exercises least.
 
@@ -1514,8 +1511,7 @@ def _graceful_stop(wait: int | None) -> None:
     only when the server is demonstrably not running. This is a real shape, not a
     hypothetical: `s6-svc -d` on a service directory that does not exist yet
     (fresh container, server service not yet selected) exits non-zero with
-    nothing running, and bare-metal `graceful-stop` exits non-zero if the REST
-    save call fails on a crashlooping server.
+    nothing running.
     """
     argv = [str(SBIN / "palworld-graceful-stop")]
     if wait is not None:
@@ -1750,10 +1746,8 @@ def _require_answerable_service_state() -> None:
     up front is the only version of this that cannot destroy a world.
 
     Gated on PALWARDEN_MODE rather than on probing for a service directory: the
-    mode is what the entrypoint decides everything else from, it is set in the
-    environment every job inherits, and it is unset on bare metal — where systemd
-    answers for the unit locally and the question is answerable — so bare metal
-    keeps working with no branch of its own.
+    mode is what the entrypoint decides everything else from and is inherited
+    by every job.
     """
     if PALWARDEN_MODE == "external":
         raise archive.ArchiveError(

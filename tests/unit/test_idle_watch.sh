@@ -168,7 +168,6 @@ set_players_rc() { printf '%s' "$1" > "$WORK/players.rc"; printf '%s' '{}' > "$W
 
 watch() { # one-shot tick; env passthrough for per-case overrides
   env -i PATH="$WORK/bin:/usr/bin:/bin" HOME="$HOME" \
-    PALWARDEN_CONTAINER=1 \
     PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
     PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/state" \
     PALWARDEN_S6_SVC_DIR="$WORK/svc" \
@@ -867,7 +866,6 @@ make_ops 0 1 true ""
 seed_db empty-old
 set_players '{"players": []}'
 env -i PATH="$WORK/bin:/usr/bin:/bin" HOME="$HOME" \
-  PALWARDEN_CONTAINER=1 \
   PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
   PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/state" \
   PALWARDEN_S6_SVC_DIR="$WORK/svc" \

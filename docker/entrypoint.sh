@@ -14,7 +14,7 @@
 # Which s6 services start is decided here at runtime by writing markers into the
 # s6 `user` bundle before handing off to /init. Runtime config (REST connection,
 # Discord webhook) is rendered from environment variables — no secrets in the
-# image. Embedded server startup follows docs/palworld-service-runbook.md §12.
+# image. See docker/README.md for the embedded process model.
 
 set -euo pipefail
 
@@ -60,7 +60,7 @@ install -d -o steam -g steam /var/lib/palworld /opt/palworld/config-backups
 # files it finds and is not constrained by the mode. 0700 keeps job files — which
 # can carry config values — off-limits to anything else in the container.
 # Only the mount point's own child is created here (never a recursive chown of a
-# mounted volume; see CLAUDE.md / runbook §11).
+# mounted volume; see CLAUDE.md / runbook §3).
 install -d -o steam -g steam -m 0700 /var/lib/palworld/jobs
 # Upload staging for the backup panel, and the deliberate counterpart to the
 # scratch directory below: these two have *opposite* ownership on purpose.
@@ -85,7 +85,7 @@ install -d -o steam -g steam -m 0700 /var/lib/palworld/jobs
 #                    reporting success. /opt/palworld is the root-owned parent this
 #                    image already puts backups and config-snapshots under.
 # Both are mount-point children only — never a recursive chown of a mounted
-# volume (see CLAUDE.md / runbook §11).
+# volume (see CLAUDE.md / runbook §3).
 install -d -o steam -g steam -m 0700 /var/lib/palworld/uploads
 install -d -o root -g root -m 0700 /opt/palworld/restore-scratch
 # Pre-create the telemetry DB owned by steam so root-context boot steps (e.g.
@@ -114,9 +114,7 @@ fi
 # from the browser on the next `docker compose up`. The env vars are the *seed*;
 # the panel owns it thereafter. Root-owned 0644 — it is tuning, not a secret.
 #
-# **Where** it lives is a container-only difference and it matters as much as the
-# seeding rule. The bare-metal default is /etc/palworld/backup.env, which is
-# genuinely persistent on a real host; in the container /etc is the writable layer,
+# **Where** it lives matters as much as the seeding rule. /etc is the writable layer,
 # which `docker compose up --force-recreate` throws away — so a schedule saved from
 # the panel reverted to the 14-day retention default on the next recreate and the
 # next --prune then deleted the very history the operator had raised retention to
@@ -206,7 +204,7 @@ fi
 # a fresh volume from the image path — root:steam 0750, which is exactly what
 # the layout needs (root writes, the steam web UI reads the 0640 file) — so
 # there is deliberately NO runtime chown/chmod here: a recursive chown of a
-# mounted volume is banned (runbook §11), and chmodding/chowning a path we have
+# mounted volume is banned (runbook §3), and chmodding/chowning a path we have
 # not validated would follow a planted symlink. A wrong-shaped directory is an
 # actionable boot failure instead.
 OPS_DIR="$(dirname "${PALWARDEN_OPS_FILE:-/etc/palworld/palwarden.env}")"

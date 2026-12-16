@@ -7,8 +7,7 @@ source /usr/local/lib/palworld-notify 2>/dev/null || true
 # aborting on "command not found".
 declare -F palworld_notify >/dev/null || palworld_notify() { :; }
 
-# The service account is read from the environment with bare-metal-preserving
-# defaults, like every other script here. Both names were hardcoded to
+# The service account is read from the environment. Both names were hardcoded to
 # "palworld", which does not exist in the container (the account there is
 # `steam`): install's owner flag then failed with "invalid user 'palworld'" before
 # tar ever ran, so jobd's `backup` action could never succeed there. Same bug the

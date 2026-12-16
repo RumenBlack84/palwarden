@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-# Paths default to the bare-metal layout; the env overrides let the container
+# Environment overrides let the image
 # (and the tests) point at a different tree.
 ENGINE_INI = Path(os.environ.get(
     "PALWORLD_ENGINE_INI",

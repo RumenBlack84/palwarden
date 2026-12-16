@@ -810,7 +810,7 @@ e2e_jobs="$WORK/e2e/jobs"
 mkdir -p "$e2e_jobs"
 e2e_env() {
   env -i PATH="$WORK/e2e/bin:/usr/bin:/bin" HOME="$HOME" \
-    PYTHONPATH="$LIB" PALWARDEN_CONTAINER=1 \
+    PYTHONPATH="$LIB" \
     PALWARDEN_PARSER_BIN="$ROOT/bin/palworld-config-parser" \
     PALWARDEN_JOBS_DIR="$e2e_jobs" \
     PALWARDEN_SBIN_DIR="$ROOT/sbin" \

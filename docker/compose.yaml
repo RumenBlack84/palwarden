@@ -51,13 +51,12 @@ services:
       MEMORY_WAIT: ${MEMORY_WAIT:-300}
       DAILY_REPORT_AT: ${DAILY_REPORT_AT:-09:00}
       # The schedule the Backups page writes, kept on the palwarden-state volume
-      # rather than at the bare-metal default /etc/palworld/backup.env. /etc is in
+      # rather than at /etc/palworld/backup.env. /etc is in
       # the container's writable layer, which `docker compose up --force-recreate`
       # destroys — so on the old path an operator's saved retention policy reverted
       # to the 14-day default on the next recreate and the following --prune
       # deleted the history they had deliberately kept. Same volume as the job
-      # queue and the telemetry DB, for the same reason. The bare-metal default is
-      # unchanged: /etc/palworld is genuinely persistent on a real host.
+      # queue and the telemetry DB, for the same reason.
       PALWORLD_BACKUP_SCHEDULE: /var/lib/palworld/backup.env
       # Settings saved from the web settings editor (palwarden-jobd's
       # settings_save), on the palwarden-state volume for exactly the reason

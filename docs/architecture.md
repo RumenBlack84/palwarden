@@ -4,61 +4,29 @@ How the `palwarden` pieces fit together on a running host.
 
 ## Big picture
 
-```
-                         ┌─────────────────────────────────────────────┐
-                         │              palworld.service                │
-                         │   PalServer.sh (user: palworld)              │
-                         │   game port 8211/udp · REST API 8212/tcp     │
-                         └───────────────┬───────────────┬─────────────┘
-                                         │               │
-                       localhost REST API│               │writes save data
-                       (ADMIN_PASSWORD)  │               ▼
-                                         │      /opt/palworld/server/Pal/Saved
-                                         │        ├── Config/LinuxServer/*.ini
-                                         │        └── SaveGames/
-                                         │
-   ┌─────────────────────────────────────┼──────────────────────────────────┐
-   │ systemd timers (background jobs)     │                                  │
-   │                                      ▼                                  │
-   │  fps-sample.timer ─────► palworld-fps sample ──┐                        │
-   │   (every 15s)                                  │  writes                │
-   │  update-check.timer ───► palworld-update       ▼                        │
-   │   (every 30m)                        /var/lib/palworld/metrics.sqlite3  │
-   │  memory-watch.timer ───► palworld-memory-watch    (fps + fps_events)    │
-   │   (every 5m)                                  ▲                          │
-   │  public-info-watch ────► palworld-public-info-watch                     │
-   │   (every 10m)              writes public-info.env                       │
-   │  service-events.timer ─► palworld-service-events sample                 │
-   │   (every 1m)               records restarts/outages as markers          │
-   │  fps-daily-report ─────► palworld-health-report discord ──┐            │
-   │   (09:00 ET)                                               │            │
-   └───────────────────────────────────────────────────────────┼───────────┘
-                                                                │
-   operator commands (manual, via sudo)                         │ reads
-     palworld-graceful-restart / -stop                          ▼
-     palworld-backup            all record ────────►  reports + FPS/player graph
-     palworld-config-apply-env  event markers                   │
-     palworld-engine-config     in metrics.sqlite3              ▼
-     palworld-config-snapshot                          palworld-notify ──► Discord webhook
-     palworld-status                                    (/etc/palworld/notify.env)
-```
+In embedded mode, the `palworld-server` s6 service runs the game as `steam`.
+The game writes saves and config to the persistent `Pal/Saved` mount. Periodic
+s6 services collect REST telemetry into SQLite, publish optional Discord
+reports, and check for updates, memory pressure, or backups due. The web UI
+queues requests; the root job worker runs only allowed actions.
+
+In external mode only the monitoring services run, using the configured remote
+REST endpoint. See the [Docker process model](../docker/README.md#process-model).
 
 ## Layers
 
-**1. The server** — `palworld.service` runs the SteamCMD-installed
-`PalServer.sh` under the `palworld` user with performance flags, logging to
-`/var/log/palworld/server.log`. All other tooling orbits this one unit.
+**1. The server** — s6 supervises the game binary directly, as `steam`, and
+sends SIGINT on shutdown to save the world. The container publishes the game
+port; the REST endpoint stays private by default.
 
 **2. REST API client layer** — `palworld-api` is the low-level client
 (`save`/`stop`/`info`/`metrics`) that talks to `127.0.0.1:8212` using HTTP Basic
 auth with `admin` + `ADMIN_PASSWORD` from `/etc/palworld/settings.env`.
 `palworld-api-save` and `palworld-api-stop` are thin notifying wrappers.
 
-**3. Lifecycle orchestration** — `palworld-graceful-stop` (save → timed API
-shutdown → wait for exit) and `palworld-graceful-restart` (stop → start → wait
-for systemd active → wait for REST API ready). Restart auto-shortens the player
-warning when the server is empty. `palworld-update` and the memory/needrestart
-hooks all funnel through these instead of raw `systemctl restart`. Every
+**3. Lifecycle orchestration** — `palworld-graceful-stop` stops the s6 service
+with SIGINT, leaving it wanted-down. `palworld-graceful-restart` stops it before
+applying config, starts it again, and probes REST if configured. Every
 supported state change — these, update, restore, the idle stop, and every wake
 path — runs under one cooperative lock, `/run/palworld-lifecycle.lock`
 (`lib/palwarden_lifecycle.py`, shared shell/Python flock protocol with inherited
@@ -90,11 +58,10 @@ Discord-safe summary.
 script calls. It reads the Discord webhook from `/etc/palworld/notify.env` and
 no-ops silently if that file is absent, so the tooling runs fine without Discord.
 
-**7. Watchers** — one-shot timer jobs: `memory-watch` (graceful restart over a
+**7. Watchers** — periodic s6 jobs: `memory-watch` (graceful restart over a
 memory threshold — the container's cgroup limit when there is one, else host RAM),
 `service-events` (notice restarts/outages and record them as markers, classified
-planned vs unexpected), `public-info-watch` (republish join info on change), and
-`launch-watch` (a dated one-off for the Palworld 1.0 launch — see below).
+planned vs unexpected), and `public-info-watch` (republish join info on change).
 Two are long-running rather than timer-driven, and supervised as such in the
 container: `idle-watch` (stop on sustained *observed* emptiness — sampler
 evidence no older than 60s plus a final empty-players check under the lifecycle
@@ -102,9 +69,8 @@ lock) and `palworld-knock` (lease the game's UDP port only while the server is
 down-and-wanted-down, wake on a matching packet; the sampler's
 `presence_state` singleton in the telemetry DB is what idle eligibility reads).
 
-Restart detection is observational on purpose: systemd's `NRestarts` resets with
-the unit and s6 keeps no counter, so sampling state + main PID is the only measure
-that means the same thing on bare metal and in the container.
+Restart detection samples state and main PID because s6 keeps no cumulative
+restart counter.
 
 **8. Web UI control plane** — the same operator commands, reachable from a
 browser on `127.0.0.1:8088`, split across a privilege boundary that is a *file*,
@@ -171,7 +137,7 @@ says so. The REST payload's `ip`/`ping`/`location` are deliberately never
 stored.
 
 What presence can't tell — what a player has *done* — comes from the saves:
-a periodic `palworld-player-stats refresh` (systemd timer / s6 service, 60s)
+a periodic `palworld-player-stats refresh` (s6 service, 60s)
 parses `Players/<uid>.sav` copies (never the live files; the game rewrites
 them on autosave) into `/var/lib/palworld/player-stats.json`, re-parsing only
 changed mtimes. The Players tab joins that snapshot to the presence cards by
@@ -224,14 +190,9 @@ in [`tools.md`](tools.md#palwarden-webui).
 
 Scheduled backups are a third path that involves neither: `palworld-backups
 --if-due --prune`, run as root on a short fixed tick by
-`palworld-backup-auto.timer` or the container's `backup-auto` service. The
-*schedule* is a file the panel writes through `backup_schedule_save`, so the web
-process never has to be given control of a timer. That file is
-`/etc/palworld/backup.env` on bare metal and `/var/lib/palworld/backup.env` in the
-container (`PALWORLD_BACKUP_SCHEDULE`): it holds operator state the panel rewrites,
-so on each platform it has to live somewhere that survives a restart of the
-tooling — in the container that means the `palwarden-state` volume, because
-`/etc/palworld` there is re-rendered into the writable layer.
+the `backup-auto` s6 service. The panel writes the **schedule** through
+`backup_schedule_save` to `/var/lib/palworld/backup.env`
+(`PALWORLD_BACKUP_SCHEDULE`), on the state volume so it survives recreation.
 
 **Why the two new directories have opposite ownership.** This is the panel's whole
 security argument, and getting either one backwards is silent on the happy path:
@@ -250,9 +211,8 @@ substituted archive would then be restored while the job reported success. That 
 not hypothetical: an earlier draft defaulted the scratch directory to
 `/var/lib/palworld/restore-scratch` and a review demonstrated exactly that. The
 tool also `fstat`s the directory it opened and refuses one it does not own, so a
-mis-provisioned host gets a clean refusal rather than a silent hole — but both
-platforms create it correctly (`install.sh`, `docker/entrypoint.sh`, and the image
-itself).
+mis-provisioned mount gets a clean refusal rather than a silent hole. The image
+and its entrypoint create the directory with the required ownership.
 
 Ordinary recovery procedures — a failed restore, changing the schedule — are in
 [`palworld-service-runbook.md`](palworld-service-runbook.md) §15.
@@ -280,18 +240,18 @@ rolled-back wake from ever starting the server. Full operator guide:
 
 | Location | Owner | Purpose |
 |----------|-------|---------|
-| `/opt/palworld/server` | `palworld` | Game install + `Pal/Saved` (config, saves). Not in this repo. |
-| `/opt/palworld/tools` | `palworld` | Web UI + reference docs (installed here). |
+| `/opt/palworld/server` | `steam` | Game install + `Pal/Saved` (config, saves). Not in this repo. |
+| `/opt/palworld/tools` | `steam` | Web UI assets. |
 | `/opt/palworld/backups` | `root` (0755) | World save tarballs from `palworld-backup`. Root-owned deliberately — see the note below. |
-| `/opt/palworld/config-backups` | `palworld` | Timestamped `PalWorldSettings.ini` / `Engine.ini` backups. |
+| `/opt/palworld/config-backups` | `steam` | Timestamped `PalWorldSettings.ini` / `Engine.ini` backups. |
 | `/opt/palworld/config-snapshots` | `root` (0755) | Labeled config+state snapshots. Root-owned deliberately — see the note below. |
 | `/etc/palworld` | mixed | `settings.env`, `notify.env`, `engine.env`, templates. |
-| `/var/lib/palworld` | root/palworld | `metrics.sqlite3`, `public-info.env`, `service-events.json` (last observed service state), and in the container `backup.env` (the schedule; `/etc/palworld/backup.env` on bare metal). |
-| `/var/lib/palworld/jobs` | `palworld` (0700) | Control-plane job queue: `<id>.json` per job. Written by the web UI, executed by `palwarden-jobd`. |
+| `/var/lib/palworld` | `steam` | `metrics.sqlite3`, `public-info.env`, `service-events.json` (last observed service state), and `backup.env` (the schedule). |
+| `/var/lib/palworld/jobs` | `steam` (0700) | Control-plane job queue: `<id>.json` per job. Written by the web UI, executed by `palwarden-jobd`. |
 | `/var/lib/palworld/wake` | `steam` (0600 DB) | Discord `/wake` receipt/quota store (`receipts.sqlite3`) — container-only, overlay opt-in; survives recreation. |
-| `/var/lib/palworld/uploads` | `palworld` (0700) | Upload staging for the backup panel. Written by the web UI, read (and emptied) by `palworld-restore --import`. |
+| `/var/lib/palworld/uploads` | `steam` (0700) | Upload staging for the backup panel. Written by the web UI, read (and emptied) by `palworld-restore --import`. |
 | `/opt/palworld/restore-scratch` | `root` (0700) | Where `palworld-restore` copies an archive to validate it. Root-owned *and* under a root-owned parent — see below. |
-| `/var/log/palworld` | palworld | `server.log`. |
+| `/var/log/palworld` | `steam` | `server.log`. |
 | `/run/palworld-*.lock` | — | `flock` files preventing overlapping timer runs. |
 | `/run/palwarden-jobd.lock` | root | `palwarden-jobd`'s exclusive lock — one worker, one job at a time. |
 
@@ -325,18 +285,8 @@ what keeps their names from being substituted), which is precisely why
   mistake a live job for an orphan.
 - That lock makes the *worker* single, not the schedule, so the backup family
   (`backup`, `backup_import`, `backup_restore`, `backup_delete`) also takes
-  `/run/palworld-backups.lock` — the scheduled tick's lock, on both platforms.
+  `/run/palworld-backups.lock` — the scheduled tick's lock.
   The tick takes it with `-n` and skips; jobd waits, because an action an operator
   queued must not be dropped for a tar that happened to be running.
 - Every config mutation writes a timestamped backup first; `engine-config` and
   `config-snapshot` add rollback paths.
-- `needrestart` is configured so unattended `apt` upgrades **report** but never
-  auto-restart `palworld.service`; an explicit needrestart request is rerouted
-  through `palworld-graceful-restart`.
-
-## Notes on the `1dot0-watch` unit
-
-`palworld-1dot0-watch.{service,timer}` + `palworld-launch-watch` were a
-**time-boxed** helper that polled every minute around the Palworld 1.0 launch
-(2026-07-10 03:30 UTC) and self-disabled once v1.0 was detected. It is kept for
-history but is effectively inert now; don't enable it on a fresh install.
