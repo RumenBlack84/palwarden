@@ -37,7 +37,14 @@ cat > "$WORK/bin/systemctl" <<EOF
 echo "\$*" >> "$WORK/systemctl.log"
 case "\$1" in
   start)
-    if [ -e "$WORK/start.sleep" ]; then sleep "$(cat "$WORK/start.sleep" 2>/dev/null || echo 0)"; fi
+    if [ -e "$WORK/start.hold" ]; then
+      touch "$WORK/start.entered"
+      for ((i=0; i<600; i++)); do
+        [ -e "$WORK/start.release" ] && break
+        sleep 0.05
+      done
+      [ -e "$WORK/start.release" ] || exit 1
+    fi
     if [ -e "$WORK/log_fdenv" ]; then
       # Liveness, not mere presence: subprocess defaults to close_fds=True,
       # which closes the lock fd in the child even when CLOEXEC was cleared —
@@ -363,21 +370,19 @@ wait "$busy_pid" 2>/dev/null || true
 # 5. Concurrent wakes: exactly one start, the other busy; zero down commands.
 # ==============================================================================
 reset_world
-rm -f "$WORK/systemctl.log" "$WORK/race-a.run" "$WORK/race-b.run"
-# The starter stub sleeps 1.0s inside `start`, so the loser's nonblocking
-# acquisition definitely overlaps the winner's transaction even on a loaded
-# machine (0.3s proved flaky: wake startup could outlive the whole window,
-# and the loser then saw already-running instead of busy).
-printf '1.0\n' > "$WORK/start.sleep"
+rm -f "$WORK/systemctl.log"
+# Hold the first wake inside its starter, with the transaction still held,
+# until the second wake has returned. A fixed sleep cannot guarantee overlap.
+: > "$WORK/start.hold"
 : > "$WORK/log_fdenv"
-( touch "$WORK/race-a.run"; while [ ! -e "$WORK/race-b.run" ]; do :; done
-  wake >"$WORK/race-a.out" 2>&1; echo $? > "$WORK/race-a.rc" ) &
+( wake >"$WORK/race-a.out" 2>&1; echo $? > "$WORK/race-a.rc" ) &
 ra=$!
-( touch "$WORK/race-b.run"; while [ ! -e "$WORK/race-a.run" ]; do :; done
-  wake >"$WORK/race-b.out" 2>&1; echo $? > "$WORK/race-b.rc" ) &
-rb=$!
-wait "$ra" "$rb" 2>/dev/null || true
-rm -f "$WORK/start.sleep" "$WORK/log_fdenv"
+for _ in $(seq 1 200); do [ -e "$WORK/start.entered" ] && break; sleep 0.05; done
+assert_file_exists "$WORK/start.entered" 'first wake reached the held starter'
+wake >"$WORK/race-b.out" 2>&1; echo $? > "$WORK/race-b.rc"
+touch "$WORK/start.release"
+wait "$ra" 2>/dev/null || true
+rm -f "$WORK/start.hold" "$WORK/log_fdenv"
 rc_a="$(cat "$WORK/race-a.rc")"; rc_b="$(cat "$WORK/race-b.rc")"
 zeros=0; seventyfive=0
 for rcv in "$rc_a" "$rc_b"; do

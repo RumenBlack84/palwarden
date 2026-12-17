@@ -944,6 +944,10 @@ try:
     status, obj, head = parse_response(raw)
     assert status == 404 and obj["code"] == "unknown_receipt", (status, obj)
     assert b"Connection: close" in head
+    # Peer EOF can arrive before the handler releases its slot in finally.
+    # Do not let the next pair race with the normal roundtrip teardown.
+    wait_until(lambda: not handler_threads(d), 1.0,
+               "normal roundtrip handler finished releasing its slot")
     # queued fixed refusal to a READING overflow peer: occupy both slots
     t0 = time.monotonic()
     box0 = [t0 + 2.0]
