@@ -28,6 +28,7 @@ EOF
 cat > "$WORK/bin/s6-svwait" <<'EOF'
 #!/usr/bin/env bash
 printf 'wait %s\n' "$1" >> "$FIXTURE/events"
+printf '%s\n' "$*" > "$FIXTURE/wait-args"
 if grep -q '^false false false ' "$FIXTURE/state"; then exit 0; fi
 exit 99
 EOF
@@ -86,6 +87,11 @@ class Handler(BaseHTTPRequestHandler):
         with (work / 'events').open('a') as log:
             print(self.path, data.get('waittime', ''), file=log)
         if self.path.endswith('/shutdown'):
+            (work / 'message').write_text(data['message'])
+            if data['waittime'] <= 0:
+                self.send_response(400)
+                self.end_headers()
+                return
             if (work / 'lose-reply').exists():
                 return
             (work / 'state').write_text('false false false -1\n')
@@ -105,14 +111,18 @@ for ((i=0;i<100;i++)); do [[ ! -s "$WORK/port" ]] || break; sleep .02; done
 printf 'REST_API_ENABLED=True\nREST_API_PORT=%s\nADMIN_PASSWORD=fixture-only\n' \
   "$(<"$WORK/port")" > "$PALWORLD_SETTINGS_ENV"
 for notice in 0 30 300; do
+    effective=$notice
+    if [[ "$notice" == 0 ]]; then effective=1; fi
     rm -f "$service/down"
     printf 'true true true 123\n' > "$WORK/state"
     : > "$WORK/events"
     out=$(timeout 8 bash "$STOP" --wait "$notice" 2>&1); rc=$?
     assert_eq "$rc" 0 "confirmed REST shutdown with wait $notice ($out)"
     assert_eq "$(<"$WORK/events")" \
-      $'svc -Q\n/v1/api/save \n/v1/api/shutdown '"$notice"$'\nwait -D' \
+      $'svc -Q\n/v1/api/save \n/v1/api/shutdown '"$effective"$'\nwait -D' \
       'fence, REST save, timed shutdown, and passive wait occur in order'
+    assert_contains "$(<"$WORK/wait-args")" "-t $(((120 + effective) * 1000)) " 'deadline includes effective player notice'
+    assert_contains "$(<"$WORK/message")" "in $effective second" 'generated player notice matches shutdown payload'
 done
 rm -f "$service/down"
 touch "$WORK/lose-reply"

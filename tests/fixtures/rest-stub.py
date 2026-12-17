@@ -59,6 +59,9 @@ class H(BaseHTTPRequestHandler):
         if self.path not in {"/v1/api/save", "/v1/api/shutdown"}:
             self.send_error(404)
             return
+        if self.path == "/v1/api/shutdown" and data["waittime"] < 1:
+            self.send_error(400)
+            return
         self.send_response(200)
         self.send_header("Content-Length", "2")
         self.end_headers()

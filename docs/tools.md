@@ -39,8 +39,10 @@ instead of re-locking.
 An already-asleep game is a no-op, even with an explicit notice window. For a
 running game, the helper prevents s6 from respawning it, requests a REST save,
 then requests shutdown with a 30-second default player notice. An explicit
-`--wait` replaces that notice. The separate stop confirmation budget defaults
-to 120 seconds after the notice. If local REST is not configured or refuses
+`--wait` replaces that notice. In the supervised path, `--wait 0` requests
+one second, the shortest notice accepted by Palworld v1.1.0. The standalone
+`palworld-api stop` passes its notice through unchanged. The separate stop
+confirmation budget defaults to 120 seconds after the notice. If local REST is not configured or refuses
 the initial connection, the helper sends one SIGINT instead and waits for the
 game to save and exit without a countdown. Neither helper force-kills the game.
 An uncertain REST shutdown is not retried. A failed stop leaves wake fenced;
@@ -162,12 +164,21 @@ or `Config/` — see [`palwarden_archive`](#libraries).
   backup via `palworld-backup` (skipped with a printed note when there is no
   world to preserve); `palworld-graceful-stop [--wait S]`, where an
   already-stopped server is success but a stop that leaves the server *running*
-  aborts; extract into `Pal/Saved.restore-<stamp>` **beside** the target, then swap
+  aborts; extract into `Pal/Saved.restore-<stamp>` **beside** the target,
+  verify the active REST settings in the staged config, then swap
   the target's **contents** — move `Pal/Saved`'s entries into
   `Pal/Saved.replaced-<stamp>` and the extracted tree's entries in;
   `chown -R` to `PALWORLD_USER`/`PALWORLD_GROUP`; start the service and wait for
   REST readiness (`--startup-timeout`, default 180s — the same check
   `graceful-restart` uses).
+
+  For embedded restore, explicitly configured local REST keeps the current
+  enable flag, port and admin password rather than the archive's. An explicit
+  disabled flag stays disabled. An undeclared REST configuration does not
+  overwrite archived settings or assert readiness. The rest of the archived
+  game settings and save still restore. A malformed staged config or invalid
+  active REST settings aborts before the world swap; inspect the diagnostic
+  and safety archive rather than bypassing the failure.
 
   The replaced tree is **deleted only on a confirmed startup**, and the three
   endings are distinct — two of them succeed:

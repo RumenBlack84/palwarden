@@ -277,6 +277,13 @@ confirm readiness — it keeps a full copy of the previous world beside the new 
 see the exit-code table in [`tools.md`](tools.md#palworld-restore) and the cleanup
 note at the end of this section.
 
+On an embedded deployment with local REST configured, the running deployment's
+REST enable flag, port, and admin password take precedence over the backup's
+values. An older archive should not roll back an admin password rotation.
+If Palwarden cannot verify the staged REST settings, it stops before replacing
+the world. For an immediate supervised stop, `--wait 0` uses a one-second
+notice on the wire; the game rejects zero.
+
 **4. Then set the server up as usual** (configure `ADMIN_PASSWORD` and other settings via Compose or the UI), and take a fresh backup once it is known good.
 
 ### Recovering from a failed or wrong restore

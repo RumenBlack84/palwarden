@@ -73,6 +73,7 @@ sys.path.insert(0, "/usr/local/lib")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import palwarden_archive as archive  # noqa: E402
 import palwarden_lifecycle as lifecycle  # noqa: E402
+from palwarden_restore_rest import prepare, RestoreSettingsError  # noqa: E402
 
 # Written by palwarden-webui as the unprivileged service account.
 UPLOAD_DIR = Path(os.environ.get("PALWARDEN_UPLOAD_DIR", "/var/lib/palworld/uploads"))
@@ -1901,6 +1902,10 @@ def restore_archive(name: str, wait: int | None = None,
                     # something else between the check and the use. See `_at`.
                     archive.extract_archive(_at(dfd, scratch.name), _at(tfd, "."))
                     print(f"extracted: {new_tree}")
+                    try:
+                        prepare(tfd, os.environ.get("PALWORLD_SETTINGS_ENV", "/etc/palworld/settings.env"))
+                    except RestoreSettingsError as exc:
+                        raise archive.ArchiveError(f"restore refused before world swap: {exc}") from None
                     # The rename below is by name, so the name is re-checked against
                     # the descriptor first: a staging tree swapped for a symlink
                     # after the extraction would otherwise be renamed into place and
