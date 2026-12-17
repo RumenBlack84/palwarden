@@ -14,7 +14,9 @@ WORK="$(mktemp -d)"
 export PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/lifecycle-state"
 trap 'rm -rf "$WORK"' EXIT
 
-mkdir -p "$WORK/steamapps"
+mkdir -p "$WORK/steamapps" "$WORK/Pal/Binaries/Linux"
+touch "$WORK/PalServer.sh" "$WORK/Pal/Binaries/Linux/PalServer-Linux-Shipping"
+chmod +x "$WORK/PalServer.sh" "$WORK/Pal/Binaries/Linux/PalServer-Linux-Shipping"
 # Fake SteamCMD: prints app_info whose public branch buildid is 100.
 cat > "$WORK/steamcmd" <<'EOF'
 #!/usr/bin/env bash
@@ -36,7 +38,10 @@ OUT
 EOF
 chmod +x "$WORK/steamcmd"
 
-set_local_build() { printf '"AppState"\n{\n\t"buildid"\t\t"%s"\n}\n' "$1" > "$WORK/steamapps/appmanifest_2394010.acf"; }
+set_local_build() {
+  printf '"AppState" { "appid" "2394010" "StateFlags" "4" "buildid" "%s" }\n' \
+    "$1" > "$WORK/steamapps/appmanifest_2394010.acf"
+}
 
 run_update() {
   PALWORLD_INSTALL_DIR="$WORK" PALWORLD_STEAMCMD="$WORK/steamcmd" PALWORLD_DROP_PRIV="" \

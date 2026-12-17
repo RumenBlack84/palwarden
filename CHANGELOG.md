@@ -12,6 +12,13 @@ release pipeline; this file is the curated, in-repo history.
 
 ## [Unreleased]
 
+### Fixed
+
+- Report managed updates as successful only after verifying the installed build
+  and, when a restart was needed, confirming startup and configured REST.
+- Refuse embedded startup after exhausted SteamCMD attempts instead of falling
+  through to an older or potentially incomplete game installation.
+
 ### Removed
 
 - **Breaking:** Docker Compose is the only supported Palwarden deployment.

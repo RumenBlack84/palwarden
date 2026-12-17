@@ -266,14 +266,16 @@ raise SystemExit(lc.main(['acquire', '--timeout', '0', '--', sys.executable,
         install = self.work / "server"
         manifest = install / "steamapps/appmanifest_2394010.acf"
         manifest.parent.mkdir(parents=True)
-        manifest.write_text('"buildid" "99"\n')
+        def write_build(build):
+            manifest.write_text(f'"AppState" {{ "appid" "2394010" "StateFlags" "4" "buildid" "{build}" }}\n')
+
         steam = self.executable("steamcmd", 'printf \'"branches"\\n"public"\\n"buildid" "100"\\n\'\n')
         for initial in ("idle", "unsafe"):
             for expected_rc in (10, 0, 1):
                 with self.subTest(initial=initial, rc=expected_rc):
                     lc.write_state(initial, force=True)
                     before = lc.read_state()
-                    manifest.write_text('"buildid" "%s"\n' % ("100" if expected_rc == 0 else "99"))
+                    write_build(100 if expected_rc == 0 else 99)
                     env = dict(os.environ, PALWORLD_INSTALL_DIR=str(install),
                                PALWORLD_STEAMCMD=str(steam if expected_rc != 1 else self.work / "missing-steamcmd"),
                                PALWORLD_DROP_PRIV="", PALWARDEN_LIB_DIR=str(ROOT / "lib"))
@@ -289,7 +291,11 @@ raise SystemExit(lc.main(['acquire', '--timeout', '0', '--', sys.executable,
         # through re-exec and still enroll this ordinary already-current run.
         lc.write_state("idle", force=True)
         before = lc.read_state()
-        manifest.write_text('"buildid" "100"\n')
+        write_build(100)
+        for path in (install / "PalServer.sh", install / "Pal/Binaries/Linux/PalServer-Linux-Shipping"):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o755)
         env = dict(os.environ, PALWORLD_INSTALL_DIR=str(install), PALWORLD_STEAMCMD=str(steam),
                    PALWORLD_DROP_PRIV="", PALWARDEN_LIB_DIR=str(ROOT / "lib"))
         r = subprocess.run([str(ROOT / "sbin/palworld-update"), "--message", "--check", "--wait", "0"],

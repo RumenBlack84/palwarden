@@ -274,13 +274,23 @@ if [[ "$MODE" == "embedded" ]]; then
     # SteamCMD self-updates and restarts on first run, and that restart can drop
     # the app context ("Missing configuration"). Retry so the second pass — on an
     # already-updated SteamCMD — installs the game.
+    installed_build=""
     for attempt in 1 2 3; do
       if $AS_STEAM "$STEAMCMD" +force_install_dir "$INSTALL_DIR" +login anonymous \
-           +app_update "$APP_ID" validate +quit; then
+           +app_update "$APP_ID" validate +quit &&
+         $AS_STEAM chmod +x "$INSTALL_DIR/PalServer.sh" \
+           "$INSTALL_DIR/Pal/Binaries/Linux/PalServer-Linux-Shipping" &&
+         installed_build=$($AS_STEAM python3 -m palwarden_steam_install "$INSTALL_DIR"); then
         break
       fi
-      log "SteamCMD attempt ${attempt} did not complete (often the self-update restart); retrying..."
+      log "SteamCMD attempt ${attempt} did not leave a verified install."
     done
+    if [[ -z "$installed_build" ]]; then
+      log "SteamCMD exhausted three attempts without a verified install; refusing to start Palworld." >&2
+      log "Inspect the SteamCMD errors and game volume; repair or restore a known-good installation before starting." >&2
+      exit 1
+    fi
+    log "Verified Palworld build ${installed_build}."
   else
     log "UPDATE_ON_START=false — skipping SteamCMD update."
   fi

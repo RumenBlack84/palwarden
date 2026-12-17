@@ -24,6 +24,19 @@ when `UPDATE_ON_START=true`; `UPDATE_CHECK=true` opts into periodic checks.
 Use the [lifecycle tools](tools.md#lifecycle) for game-only operations and
 allow the game time to save when stopping the container.
 
+If boot exhausts its SteamCMD attempts without a complete install, it exits
+before starting the game, even when an old launcher is still present. Check
+the SteamCMD errors and the installed volume. Retry with the intended volume,
+or restore a known-good game install from an offline copy. Setting
+`UPDATE_ON_START=false` skips SteamCMD; it does not repair a partial update.
+
+If a managed update leaves the game stopped, check the install before starting
+it. A later scheduled update may repair the files without waking the game.
+An installed build with failed REST readiness is a different case: inspect the
+running process and REST configuration before issuing another lifecycle action.
+For a failed maintenance marker, follow the [acknowledgement procedure](#17-idle-shutdown-and-knock-wake)
+only after confirming the stopped state.
+
 ## 14. Recovering the web UI control plane
 
 The `config-webui` s6 service runs `palwarden-webui --serve` unprivileged and
