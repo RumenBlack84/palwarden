@@ -53,6 +53,27 @@ docker build "${BUILD_OPTS[@]}" -q -f "$REPO/docker/Dockerfile" -t "$IMG" "$REPO
   || { fail "build failed"; assert_report; exit 1; }
 itest_track_image "$IMG"
 
+# Reproduce a bind-mounted payload owned by a different host UID, even when
+# the local test runner happens to share the image's steam UID.
+foreign_payload() {
+  local name="$1" server="$2" rc
+  # Expand paths and identity checks inside the fixture container.
+  # shellcheck disable=SC2016
+  itest_run "$name" --network none --user 0:0 --entrypoint /bin/sh \
+    -v "$server":/fixture "$IMG" -ec '
+      test "$(id -u steam)" != 12345
+      for path in /fixture/PalServer.sh /fixture/Pal/Binaries/Linux/PalServer-Linux-Shipping; do
+        test -f "$path" && test ! -L "$path" || exit 1
+        chown 12345 "$path"
+        chmod 0755 "$path"
+        test "$(stat -c "%u:%a" "$path")" = 12345:755
+        s6-setuidgid steam test -x "$path"
+      done' >/dev/null || return 1
+  rc=$(timeout 15 docker wait "$name") && [[ "$rc" == 0 ]]
+}
+foreign_payload "$C-ownership" "$WORK/server" \
+  || { fail 'could not establish foreign-owned executable payload'; assert_report; exit 1; }
+
 itest_run "$C" --network none \
   -e PALWARDEN_MODE=embedded -e UPDATE_ON_START=false -e ADMIN_PASSWORD=not-a-real-admin-password \
   -v "$WORK/server":/opt/palworld/server \
@@ -79,6 +100,8 @@ out="$(docker exec -e PALWORLD_STEAMCMD=/fake-steamcmd -e STUB_REMOTE_BUILDID=20
 assert_eq "$rc" "0" "update-apply exits 0"
 assert_contains "$out" "update complete" "reports update complete"
 assert_eq "$(buildid)" "200" "manifest bumped to new build 200"
+assert_eq "$(docker exec "$C" stat -c '%u:%a' /opt/palworld/server/PalServer.sh /opt/palworld/server/Pal/Binaries/Linux/PalServer-Linux-Shipping)" \
+  $'12345:755\n12345:755' 'managed update preserves foreign ownership and mode'
 
 # Server came back up after the restart, with a new supervised pid.
 up=0
@@ -166,6 +189,9 @@ boot_case() {
   mkdir -p "$dir" || return 1
   if [[ "$seed" == yes ]]; then
     itest_copy_fixture "$REPO/tests/fixtures/fake-server-rest" "$dir/server" || return 1
+    if [[ "$label" == retry ]]; then
+      foreign_payload "$name-ownership" "$dir/server" || return 1
+    fi
   else
     mkdir "$dir/server" || return 1
   fi
@@ -203,6 +229,8 @@ for label in retry optout; do
   assert_eq "$(docker exec "$C-$label" s6-svstat -o up /run/service/palworld-server)" true "$label: game comes up"
   if [[ "$enabled" == true ]]; then
     assert_eq "$(wc -l < "$WORK/boot-$label/server/.fake-attempts")" 2 'retry succeeds on its verified second attempt'
+    assert_eq "$(docker exec "$C-$label" stat -c '%u:%a' /opt/palworld/server/PalServer.sh /opt/palworld/server/Pal/Binaries/Linux/PalServer-Linux-Shipping)" \
+      $'12345:755\n12345:755' 'boot update preserves foreign ownership and mode'
   else
     assert_path_absent "$WORK/boot-$label/server/.fake-attempts" 'opt-out never invokes SteamCMD'
   fi

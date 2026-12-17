@@ -89,7 +89,7 @@ def read_app_state(path):
     return app_state(raw.decode("utf-8-sig"))
 
 
-def build_id(install_dir, *, expected=None, metadata_only=False):
+def build_id(install_dir, *, expected=None, metadata_only=False, prepare_executables=False):
     directory = Path(install_dir)
     fields = read_app_state(directory / "steamapps" / f"appmanifest_{APP_ID}.acf")
     build = fields.get("buildid")
@@ -102,7 +102,20 @@ def build_id(install_dir, *, expected=None, metadata_only=False):
             raise InstallError(f"Steam reports installed build {build}; expected build {expected}")
         for relative in ("PalServer.sh", SERVER_BINARY):
             executable = directory / relative
-            if executable.is_symlink() or not executable.is_file() or not os.access(executable, os.X_OK):
+            try:
+                st = executable.lstat()
+            except FileNotFoundError:
+                raise InstallError(f"missing or non-executable server file: {relative}") from None
+            if not stat.S_ISREG(st.st_mode):
+                raise InstallError(f"missing or non-executable server file: {relative}")
+            # Already usable payload may belong to the host's bind-mount owner.
+            # Repair only our own regular files, and only when needed.
+            if prepare_executables and not os.access(executable, os.X_OK) and st.st_uid == os.geteuid():
+                try:
+                    executable.chmod(stat.S_IMODE(st.st_mode) | stat.S_IXUSR, follow_symlinks=False)
+                except OSError as exc:
+                    raise InstallError(f"could not set execute permission on server file: {relative}") from exc
+            if not os.access(executable, os.X_OK):
                 raise InstallError(f"missing or non-executable server file: {relative}")
     return build
 
@@ -113,11 +126,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--expected-build")
     mode.add_argument("--metadata-only", action="store_true")
+    parser.add_argument("--prepare-executables", action="store_true")
     args = parser.parse_args()
     if args.expected_build is not None and not positive_build(args.expected_build):
         parser.error("expected build must be a positive decimal ID")
     try:
-        print(build_id(args.install_dir, expected=args.expected_build, metadata_only=args.metadata_only))
+        print(build_id(args.install_dir, expected=args.expected_build, metadata_only=args.metadata_only,
+                       prepare_executables=args.prepare_executables))
     except InstallError as exc:
         print(f"palwarden: {exc}", file=sys.stderr)
         return 1

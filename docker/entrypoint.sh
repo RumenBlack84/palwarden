@@ -278,9 +278,7 @@ if [[ "$MODE" == "embedded" ]]; then
     for attempt in 1 2 3; do
       if $AS_STEAM "$STEAMCMD" +force_install_dir "$INSTALL_DIR" +login anonymous \
            +app_update "$APP_ID" validate +quit &&
-         $AS_STEAM chmod +x "$INSTALL_DIR/PalServer.sh" \
-           "$INSTALL_DIR/Pal/Binaries/Linux/PalServer-Linux-Shipping" &&
-         installed_build=$($AS_STEAM python3 -m palwarden_steam_install "$INSTALL_DIR"); then
+         installed_build=$($AS_STEAM python3 -m palwarden_steam_install "$INSTALL_DIR" --prepare-executables); then
         break
       fi
       log "SteamCMD attempt ${attempt} did not leave a verified install."
@@ -306,14 +304,16 @@ if [[ "$MODE" == "embedded" ]]; then
     log "Seeding PalWorldSettings.ini from DefaultPalWorldSettings.ini."
     $AS_STEAM cp "$INSTALL_DIR/DefaultPalWorldSettings.ini" "$CFG"
   fi
-  $AS_STEAM chmod +x "$INSTALL_DIR/PalServer.sh" || true
+
   # Replicate PalServer.sh's binary prep so we can supervise the game binary
   # directly (clean SIGINT delivery): copy steamclient.so and mark it +x.
   if [[ -f "$INSTALL_DIR/linux64/steamclient.so" ]]; then
     $AS_STEAM install -Dm644 "$INSTALL_DIR/linux64/steamclient.so" \
       "$INSTALL_DIR/Pal/Binaries/Linux/steamclient.so" 2>/dev/null || true
   fi
-  $AS_STEAM chmod +x "$INSTALL_DIR/Pal/Binaries/Linux/PalServer-Linux-Shipping" 2>/dev/null || true
+  if [[ "${UPDATE_ON_START:-true}" != "true" ]]; then
+    $AS_STEAM chmod +x "$INSTALL_DIR/Pal/Binaries/Linux/PalServer-Linux-Shipping" 2>/dev/null || true
+  fi
 
   # Apply env-driven settings to the server's PalWorldSettings.ini before it
   # starts: enables the REST API (so embedded telemetry works out of the box),

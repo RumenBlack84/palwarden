@@ -39,6 +39,10 @@ acf "$valid"
 chmod -x "$BINARY"
 assert_rc 1 verify
 assert_eq "$(verify --metadata-only)" 200 'metadata-only mode does not check the executable payload'
+assert_rc 1 verify --expected-build 201 --prepare-executables
+assert_eq "$(stat -c %A "$BINARY" | cut -c4)" '-' 'wrong build does not change executable mode'
+assert_eq "$(verify --expected-build 200 --prepare-executables)" 200 'verified install repairs owner execute permission if needed'
+assert_rc 0 verify --expected-build 200
 rm -f "$MANIFEST"
 mkfifo "$MANIFEST"
 assert_rc 1 timeout 4 env PYTHONPATH="$DIR/../../lib" python3 -m palwarden_steam_install "$WORK"

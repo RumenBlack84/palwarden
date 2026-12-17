@@ -70,7 +70,7 @@ if [[ "$CHECK_ONLY" -eq 0 ]]; then
 fi
 
 installed_build() {
-  PYTHONPATH="$_pw_lc_helper${PYTHONPATH:+:$PYTHONPATH}" \
+  $DROP_PRIV env PYTHONPATH="$_pw_lc_helper${PYTHONPATH:+:$PYTHONPATH}" \
     python3 -m palwarden_steam_install "$INSTALL_DIR" "$@"
 }
 
@@ -122,11 +122,7 @@ validation_note=""
 if [[ "$VALIDATE" -eq 1 ]]; then validation_note=" with validation"; fi
 palworld_notify start "downloading Palworld update to build \`${remote}\`${validation_note}."
 if $DROP_PRIV "${cmd[@]}"; then
-  # Only repair executable bits on the installed launch targets. Never
-  # recursively change ownership or touch the managed config on this path.
-  if ! $DROP_PRIV chmod +x "$INSTALL_DIR/PalServer.sh" \
-      "$INSTALL_DIR/Pal/Binaries/Linux/PalServer-Linux-Shipping" ||
-     ! new_local=$(installed_build --expected-build "$remote"); then
+  if ! new_local=$(installed_build --expected-build "$remote" --prepare-executables); then
     palworld_notify error "SteamCMD returned success but the install could not be verified; game remains stopped."
     echo "Palworld install not verified; inspect SteamCMD before starting the game." >&2
     exit 1
