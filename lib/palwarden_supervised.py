@@ -254,8 +254,12 @@ def main():
             state = supervisor.state()
             print(int(state.up and state.wanted and state.normally and not state.marked))
         elif args.action == "stop":
-            print(stop(supervisor, args.wait, args.message if args.message is not None
-                       else f"Server maintenance: stopping in {args.wait} seconds.", args.timeout))
+            # Real Palworld rejects a zero-second shutdown request. Translate
+            # it before sending anything, never by retrying an attempted POST.
+            notice = max(1, args.wait)
+            unit = "second" if notice == 1 else "seconds"
+            print(stop(supervisor, notice, args.message if args.message is not None
+                       else f"Server maintenance: stopping in {notice} {unit}.", args.timeout))
         else:
             print(start(supervisor, args.timeout))
     except Refused as exc:

@@ -2,9 +2,29 @@
 # Test fixture: a stand-in Palworld server binary that ALSO serves a minimal REST
 # API on :8212, including save and timed shutdown for the update-apply flow.
 import http.server, socketserver, threading, signal, sys, time, json
+import base64, os, re
 from pathlib import Path
 
+
+def expected_auth():
+    if os.environ.get("PALWORLD_FIXTURE_AUTH") != "1":
+        return None
+    ini = Path(__file__).resolve().parents[2] / "Saved/Config/LinuxServer/PalWorldSettings.ini"
+    match = re.search(r'\bAdminPassword="([a-zA-Z0-9-]+)"', ini.read_text())
+    if match is None:
+        raise ValueError("fixture requires a simple synthetic AdminPassword")
+    return "Basic " + base64.b64encode(f"admin:{match[1]}".encode()).decode()
+
+
+AUTH = expected_auth()
+
 class H(http.server.BaseHTTPRequestHandler):
+    def _authorized(self):
+        if AUTH is None or self.headers.get("Authorization") == AUTH:
+            return True
+        self.send_error(401)
+        return False
+
     def _ok(self, obj):
         b = json.dumps(obj).encode()
         self.send_response(200)
@@ -12,6 +32,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
     def do_GET(self):
+        if not self._authorized():
+            return
         if self.path.startswith("/v1/api/info"):
             if Path(".fake-rest-unready").exists():
                 self.send_error(503)
@@ -22,11 +44,16 @@ class H(http.server.BaseHTTPRequestHandler):
         else:
             self.send_response(404); self.end_headers()
     def do_POST(self):
+        if not self._authorized():
+            return
         data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/v1/api/save":
             print("[game] REST save", flush=True)
             self._ok({})
         elif self.path == "/v1/api/shutdown":
+            if data["waittime"] < 1:
+                self.send_error(400)
+                return
             print(f"[game] REST shutdown wait={data['waittime']}", flush=True)
             self._ok({})
             threading.Timer(data["waittime"], signal.raise_signal, args=(signal.SIGINT,)).start()

@@ -81,30 +81,50 @@ assert_contains "$out" "players" "the usage line names the players action"
 # --- players: a real action hitting the real path ------------------------------
 # A one-shot recording server, so the assertion is on the request that actually
 # went out — not on the case statement's spelling.
-PORT_REC=18131
-python3 - "$PORT_REC" "$WORK/request.log" <<'PY' &
+start_players_fixture() {
+    rm -f "$WORK/ready-port"
+    python3 - "$WORK" <<'PY' &
 import http.server, sys
-port, log = int(sys.argv[1]), sys.argv[2]
+from pathlib import Path
+work = Path(sys.argv[1])
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        open(log, "w").write(f"{self.command} {self.path}\n")
+        (work / "request.log").write_text(f"{self.command} {self.path}\n")
         body = b'{"players": []}'
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
     def log_message(self, *a): pass
-with http.server.HTTPServer(("127.0.0.1", port), H) as s:
+with http.server.HTTPServer(("127.0.0.1", 0), H) as s:
     # One request or ten seconds, whichever first — an action that never
     # connects (the failing-test state) must not hang the suite.
     s.timeout = 10
+    (work / "port.tmp").write_text(str(s.server_port))
+    (work / "port.tmp").replace(work / "ready-port")
     s.handle_request()
 PY
-REC_PID=$!
-sleep 0.3
-printf 'REST_API_ENABLED=True\nADMIN_PASSWORD=x\nREST_API_PORT=%s\nREST_API_HOST=127.0.0.1\n' "$PORT_REC" > "$CFG"
+    fixture_pid=$!
+    # The fixture publishes its ephemeral port only after it is listening.
+    for ((i=0; i<200; i++)); do
+        if [[ -s "$WORK/ready-port" ]]; then
+            printf 'REST_API_ENABLED=True\nADMIN_PASSWORD=x\nREST_API_PORT=%s\nREST_API_HOST=127.0.0.1\n' \
+                "$(<"$WORK/ready-port")" > "$CFG"
+            return 0
+        fi
+        kill -0 "$fixture_pid" 2>/dev/null || break
+        sleep .05
+    done
+    kill "$fixture_pid" 2>/dev/null || true
+    wait "$fixture_pid" 2>/dev/null || true
+    fail 'players HTTP fixture did not start listening'
+    assert_report
+    exit 1
+}
+
+start_players_fixture
 out="$(api players 2>&1)"; rc=$?
-wait "$REC_PID" 2>/dev/null
+assert_rc 0 wait "$fixture_pid"
 assert_eq "$rc" "0" "players succeeds against a live API (output: $out)"
 assert_contains "$out" '"players"' "players prints the API's JSON"
 assert_file_contains "$WORK/request.log" "GET /v1/api/players" \
@@ -116,27 +136,9 @@ assert_file_contains "$WORK/request.log" "GET /v1/api/players" \
 # STDERR: with "HTTP 200 OK" on stdout, every real in-container sample died
 # with "API output is not one JSON object" and idle stop never armed. The
 # contract the F3 parser documents: raw REST body on stdout, errors on stderr.
-PORT_PURE=18132
-python3 - "$PORT_PURE" <<'PY' &
-import http.server, sys
-port = int(sys.argv[1])
-class H(http.server.BaseHTTPRequestHandler):
-    def do_GET(self):
-        body = b'{"players": []}'
-        self.send_response(200)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-    def log_message(self, *a): pass
-with http.server.HTTPServer(("127.0.0.1", port), H) as s:
-    s.timeout = 10
-    s.handle_request()
-PY
-PURE_PID=$!
-sleep 0.3
-printf 'REST_API_ENABLED=True\nADMIN_PASSWORD=x\nREST_API_PORT=%s\nREST_API_HOST=127.0.0.1\n' "$PORT_PURE" > "$CFG"
+start_players_fixture
 out="$(api players 2>/dev/null)"; rc=$?
-wait "$PURE_PID" 2>/dev/null
+assert_rc 0 wait "$fixture_pid"
 assert_eq "$rc" "0" "players succeeds (output: $out)"
 assert_eq "$out" '{"players": []}' \
   "success stdout is the raw JSON body ONLY (status line must go to stderr)"

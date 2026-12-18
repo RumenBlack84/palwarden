@@ -454,7 +454,7 @@ itest_copy_fixture "$FAKE_REST_SRC" "$LWORK/server" || fail "L: fixture copy fai
 # extra archive into the directory between "delete the only archive" and "check it
 # is gone". The panel's own actions are all explicit here.
 run_c "$L" -e PALWARDEN_MODE=embedded -e UPDATE_ON_START=false \
-  -e ADMIN_PASSWORD=not-a-real-admin-password -e BACKUP_ENABLED=false \
+  -e ADMIN_PASSWORD=fixture-active-credential -e PALWORLD_FIXTURE_AUTH=1 -e BACKUP_ENABLED=false \
   -v "$LWORK/server":/opt/palworld/server "$IMG"
 wait_up "$L" palworld-server || fail "L: server did not come up"
 
@@ -521,10 +521,21 @@ docker exec "$L" sh -c 'install -d -o steam -g steam /opt/palworld/server/Pal/Sa
   && printf "world-marker-ORIGINAL\n" > /opt/palworld/server/Pal/Saved/SaveGames/0/Level.sav'
 
 # 1. Create a backup through the API.
+assert_rc 0 docker exec "$L" palworld-api info
+# Archive a different password while the fixture process still authenticates
+# using the current settings it read at startup, like the actual game.
+# shellcheck disable=SC2016 # Expand the fixture path in the container shell.
+assert_rc 0 docker exec "$L" sh -ec 'f=/opt/palworld/server/Pal/Saved/Config/LinuxServer/PalWorldSettings.ini
+  grep -q "AdminPassword=\"fixture-active-credential\"" "$f"
+  sed -i "s/AdminPassword=\"fixture-active-credential\"/AdminPassword=\"fixture-old-credential\"/" "$f"'
 l_job '{"action":"backup","params":{}}' 60
 assert_eq "$JOB_STATE" "succeeded" "L1: a backup job runs to success (body: $JOB_BODY)"
 l_name="$(docker exec "$L" sh -c 'ls -1 /opt/palworld/backups | head -1')"
 assert_contains "$l_name" "palworld-save-" "L1: it produced an archive ($l_name)"
+# shellcheck disable=SC2016 # The archive path is $1 in the container shell.
+assert_rc 0 docker exec "$L" sh -ec '
+  tar -xOzf "$1" Config/LinuxServer/PalWorldSettings.ini | grep -qF "AdminPassword=\"fixture-old-credential\""
+' sh "/opt/palworld/backups/$l_name"
 
 # 2. Download it, byte for byte. This is the operator's off-host copy, and it is
 #    the only thing that survives step 3.
@@ -600,6 +611,10 @@ assert_contains "$JOB_BODY" "cleaned up: removed the replaced world" \
   "L7: the replaced tree is removed only on a confirmed startup"
 assert_eq "$(docker exec "$L" sh -c 'ls -d /opt/palworld/server/Pal/Saved.replaced-* 2>/dev/null | wc -l')" \
   "0" "L7: ...so none is left behind"
+assert_rc 0 docker exec "$L" palworld-api info
+assert_eq "$(docker exec "$L" curl -s -o /dev/null -w '%{http_code}' \
+  -u admin:fixture-old-credential http://127.0.0.1:8212/v1/api/info)" 401 \
+  'L7: restored game rejects the archive credential'
 
 # --- Scenario M: the scheduled tick is wired to the supervisor ---------------
 # The tick is what makes backups happen without an operator, and it is enabled on
