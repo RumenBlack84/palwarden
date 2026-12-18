@@ -12,6 +12,15 @@ release pipeline; this file is the curated, in-repo history.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-18
+
+### Removed
+
+- **Breaking:** Docker Compose is the only supported Palwarden deployment.
+  Removed the native installer, systemd units, hooks, and distro packages.
+  Operators upgrading a native install should read the [legacy cutover procedure](docs/palworld-service-runbook.md#18-migrating-a-bare-metal-server-to-the-container-cutover-procedure)
+  before stopping or removing any part of the existing deployment.
+
 ### Fixed
 
 - Report managed updates as successful only after verifying the installed build
@@ -19,12 +28,16 @@ release pipeline; this file is the curated, in-repo history.
 - Refuse embedded startup after exhausted SteamCMD attempts instead of falling
   through to an older or potentially incomplete game installation.
 
-### Removed
+- Confirm Docker shutdown before applying configuration, updating, or restoring.
+  Supervised `--wait 0` uses a one-second notice accepted by the game; an already
+  sleeping server needs no REST shutdown request.
+- Preserve the active deployment's REST settings when restoring an older world
+  archive, so a restore does not undo an admin password rotation.
 
-- **Breaking:** Docker Compose is the only supported Palwarden deployment.
-  Removed the native installer, units, hooks, and distro packages. Operators
-  upgrading a native install should read the [legacy cutover procedure](docs/palworld-service-runbook.md#18-migrating-a-bare-metal-server-to-the-container-cutover-procedure)
-  before stopping or removing any part of the existing deployment.
+### Upgrade notes
+
+- Back up the world and configuration before upgrading. Rolling back the
+  Palwarden Docker image is not a Palworld game-version downgrade.
 
 ## [0.3.0] - 2026-12-09
 
