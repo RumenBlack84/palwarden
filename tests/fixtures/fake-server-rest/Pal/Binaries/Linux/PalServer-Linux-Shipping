@@ -2,6 +2,7 @@
 # Test fixture: a stand-in Palworld server binary that ALSO serves a minimal REST
 # API on :8212, including save and timed shutdown for the update-apply flow.
 import http.server, socketserver, threading, signal, sys, time, json
+from pathlib import Path
 
 class H(http.server.BaseHTTPRequestHandler):
     def _ok(self, obj):
@@ -12,7 +13,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         if self.path.startswith("/v1/api/info"):
-            self._ok({"version": "v1.0.0", "servername": "fake"})
+            if Path(".fake-rest-unready").exists():
+                self.send_error(503)
+            else:
+                self._ok({"version": "v1.0.0", "servername": "fake"})
         elif self.path.startswith("/v1/api/metrics"):
             self._ok({"serverfps": 60, "currentplayernum": 0, "maxplayernum": 32, "uptime": 10, "days": 1})
         else:

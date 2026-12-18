@@ -67,18 +67,24 @@ server down — it is started regardless and the script exits nonzero so the
 caller sees the apply failed.
 
 ### `palworld-update`
-`/usr/local/sbin/palworld-update [--check] [--notify-no-update]`
+`/usr/local/sbin/palworld-update [--check] [--notify-no-update] [--no-validate] [--startup-timeout SECONDS]`
 
 Compares the local Steam buildid against the public branch before doing anything.
-- default: exits 0 and does nothing if up to date; if an update exists, posts a
-  Discord notice, stops the embedded service, runs SteamCMD
-  `app_update 2394010` (adding `validate` only when requested), restarts if it was running, and reports
-  completion. Safe to run on a timer.
-- `--check`: exit 0 if current, exit 10 if an update is available; never touches
-  the server.
+- A managed no-op requires a complete local install at the observed Steam build.
+  Otherwise the updater confirms shutdown, runs SteamCMD `app_update 2394010`,
+  and verifies the installed build, completed manifest and executable files.
+- An unverified install fails and is left stopped. A verified install restarts
+  only a previously running game. If configured REST never becomes ready, the
+  command fails without retrying startup or claiming completion. If REST is
+  not configured, the command reports process-up with readiness unverified.
+- `--check`: exit 0 for current build metadata, exit 10 if an update is
+  available; never touches the game and does not verify the installed payload.
+- `--no-validate`: omit SteamCMD's optional content validation pass, not
+  Palwarden's post-install checks. `--startup-timeout` defaults to 180 seconds.
 - `--notify-no-update`: also post a Discord message when already current.
 
-Records `update detected` / `completed` markers.
+Records an update-detected marker and marks completion only after the checks
+applicable to that operation pass. See [update recovery](palworld-service-runbook.md#11-updates-and-persistent-volumes).
 
 ### `palworld-backup`
 `/usr/local/sbin/palworld-backup`
