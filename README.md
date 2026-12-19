@@ -5,26 +5,38 @@
 [![Latest release](https://img.shields.io/github/v/release/RumenBlack84/palwarden?sort=semver)](https://github.com/RumenBlack84/palwarden/releases)  
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 
-Palwarden helps you **host and look after a Palworld dedicated server**. If you
-run a private world for friends, it gives you a browser dashboard to change
-settings, check how the server is performing, and recover a world from backup
-without handling every task from the command line. You bring the host;
-Palwarden is self-hosted software, not a hosting service.
+> **AI disclosure:** AI assistants helped draft designs, write code and tests,
+> and review changes. The maintainer directs the work and makes release
+> decisions. For larger changes, we review the design and implementation plan
+> separately, run unit and Docker integration tests in CI, and use disposable
+> real-game tests for behavior a stub can't prove. See [how we develop and test Palwarden](docs/development.md).
+
+## What Palwarden does
+
+**Host a Palworld dedicated server without doing every admin task by hand.**
+Palwarden is self-hosted: you bring a Docker host, and Palwarden gives you a
+browser dashboard and tools to keep your world running.
+
+- **Spend less time on maintenance.** Edit settings from the dashboard, schedule
+  backups, restore a world when needed, and let Palwarden install game updates
+  with player notice and a graceful save and restart. [Docker guide](docker/README.md)
+- **Find out when performance changed.** A local SQLite database keeps server FPS,
+  player counts, and maintenance events. Use dashboard graphs and before/after
+  comparisons to see whether a slowdown started after a change. [Telemetry and reporting](docs/tools.md#telemetry--reporting)
+- **Get updates in Discord.** An optional webhook delivers daily health reports
+  with performance graphs, plus maintenance notifications. [Discord notifications](docker/README.md#credentials--notifications)
+- **Let the server sleep until friends want to play.** Palwarden can stop an empty
+  server, and an optional Discord bot lets players bring it back with `/wake`.
+  [Idle shutdown guide](docker/README.md#idle-shutdown--knock-wake) · [Discord bot setup](docs/discord-bot-setup.md)
 
 **Palwarden 1.x is stable and Docker-only.** See the
 [latest stable release](https://github.com/RumenBlack84/palwarden/releases/latest)
-for release notes. Back up your world and configuration before upgrading.
+for release notes.
 
 ## Choose how to use Palwarden
 
-**Embedded mode — host and manage the game.** This is the recommended setup
-if you want Palwarden to run the dedicated server for you. It can:
-
-- Edit game settings and view server performance from the dashboard.
-- Save the world before a managed stop or restart, schedule backups, and
-  restore an earlier save when needed.
-- Optionally install game updates, put an empty server to sleep, or let players
-  request a wake from Discord.
+**Embedded mode — host and manage the game.** This is the recommended setup.
+It runs the game and provides the dashboard and automations described above.
 
 **External mode — monitor a server you already run.** Palwarden collects
 performance and player metrics over the server's REST API and can send daily
