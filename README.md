@@ -1,48 +1,167 @@
-# palwarden
+# Palwarden
 
 [![CI](https://github.com/RumenBlack84/palwarden/actions/workflows/ci.yml/badge.svg)](https://github.com/RumenBlack84/palwarden/actions/workflows/ci.yml)  
 [![Release](https://github.com/RumenBlack84/palwarden/actions/workflows/release.yml/badge.svg)](https://github.com/RumenBlack84/palwarden/actions/workflows/release.yml)  
 [![Latest release](https://img.shields.io/github/v/release/RumenBlack84/palwarden?sort=semver)](https://github.com/RumenBlack84/palwarden/releases)  
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 
-> [!WARNING]
-> **Under active development — not complete or stable.**
-> `palwarden` is still being built and its interfaces, file layouts and defaults
-> can change without notice. It has not been proven across a wide range of hosts
-> or Palworld versions. Test it against a server you can afford to break — take
-> backups first, and use it at your own risk. This notice will be removed once the
-> project is closer to done.
+Palwarden helps you **host and look after a Palworld dedicated server**. If you
+run a private world for friends, it gives you a browser dashboard to change
+settings, check how the server is performing, and recover a world from backup
+without handling every task from the command line. You bring the host;
+Palwarden is self-hosted software, not a hosting service.
 
-Docker-based operational tooling for a self-hosted **Palworld dedicated server**.
+**Palwarden 1.x is stable and Docker-only.** See the
+[latest stable release](https://github.com/RumenBlack84/palwarden/releases/latest)
+for release notes. Back up your world and configuration before upgrading.
 
-- **Embedded** runs the game under s6 with a local web control plane, graceful
-  save-aware lifecycle operations, backups and restore, config editing,
-  telemetry, and optional automatic updates, idle shutdown, and Discord wake.
-- **External** monitors an existing server using its REST API without taking
-  control of its process or world files.
+## Choose how to use Palwarden
 
-## Quick start
+**Embedded mode — host and manage the game.** This is the recommended setup
+if you want Palwarden to run the dedicated server for you. It can:
 
-Install Docker Engine and Docker Compose v2. From a checkout:
+- Edit game settings and view server performance from the dashboard.
+- Save the world before a managed stop or restart, schedule backups, and
+  restore an earlier save when needed.
+- Optionally install game updates, put an empty server to sleep, or let players
+  request a wake from Discord.
+
+**External mode — monitor a server you already run.** Palwarden collects
+performance and player metrics over the server's REST API and can send daily
+Discord reports. It does not provide the dashboard, manage the game process,
+or back up the world. See the [external setup guide](docker/README.md#quick-start--external-monitor-an-existing-server).
+
+---
+
+## Quick start: host a server
+
+Install Docker Engine and Docker Compose v2 on a Linux `amd64` host. Create a
+new directory for the two files below.
+
+### 1. Create `compose.yaml`
+
+Download [`docker/quickstart.compose.yaml`](docker/quickstart.compose.yaml) or copy the block below. Save it as `compose.yaml`:
+
+```yaml
+services:
+  palwarden:
+    image: ghcr.io/rumenblack84/palwarden:latest
+    restart: unless-stopped
+    stop_grace_period: 120s
+    env_file: .env
+    ports:
+      - "8211:8211/udp"
+      - "8088:8088"
+    volumes:
+      - palworld-server:/opt/palworld/server
+      - palworld-saved:/opt/palworld/server/Pal/Saved
+      - palwarden-state:/var/lib/palworld
+      - palwarden-backups:/opt/palworld/backups
+      - palwarden-config-snapshots:/opt/palworld/config-snapshots
+      - palwarden-config-backups:/opt/palworld/config-backups
+      - palwarden-ops:/var/lib/palwarden-ops
+
+volumes:
+  palworld-server:
+  palworld-saved:
+  palwarden-state:
+  palwarden-backups:
+  palwarden-config-snapshots:
+  palwarden-config-backups:
+  palwarden-ops:
+```
+
+### 2. Configure `.env`
+
+Download [`docker/quickstart.env.example`](docker/quickstart.env.example) or copy the block below. Save it as `.env` beside `compose.yaml`:
+
+```dotenv
+# Copy to .env alongside the quick-start compose.yaml. Keep .env private.
+PALWARDEN_MODE=embedded
+
+# Choose a strong, unique game admin password. This also enables local REST.
+ADMIN_PASSWORD=
+
+# Recommended: keep the server compatible with Steam clients that auto-update.
+# Set false if you prefer to schedule Palworld game updates yourself.
+UPDATE_CHECK=true
+#UPDATE_CHECK_INTERVAL=1800   # seconds between Steam checks
+#UPDATE_WAIT=300              # player notice in seconds before a running server stops
+#UPDATE_ON_START=true         # installs the game on first boot; leave true until installed
+
+# Game settings (applied at startup).
+#PALWORLD_CFG_SERVER_NAME='My Palworld Server'
+#PALWORLD_CFG_SERVER_DESCRIPTION='A private world for friends'
+#PALWORLD_CFG_SERVER_PASSWORD=
+#PALWORLD_CFG_MAX_PLAYERS=32
+
+# Pin all three for stable dashboard credentials across container recreation.
+# Otherwise the dashboard credentials are generated when the container starts.
+#WEBUI_USER=admin
+#WEBUI_PASSWORD=
+#WEBUI_TOKEN=
+# To allow dashboard changes from another machine, list the exact hostnames
+# or IPs you use in the browser URL (no scheme or port).
+#PALWARDEN_WEBUI_ORIGIN_HOSTS=192.168.1.10,palworld.lan
+
+# Discord reports and notifications; does not enable player /wake.
+#DISCORD_WEBHOOK=
+#DAILY_REPORT_AT=09:00         # UTC
+
+# Initial backup and idle settings. Once saved, use the dashboard to edit them.
+#BACKUP_ENABLED=true
+#BACKUP_INTERVAL_HOURS=24
+#BACKUP_RETENTION_DAYS=14
+#BACKUP_KEEP_MIN=3
+#IDLE_TIMEOUT=0              # minutes; 0 disables automatic sleep
+#KNOCK_ENABLED=false
+
+# Telemetry sampling and retention.
+#FPS_SAMPLE_INTERVAL=15       # seconds
+#FPS_RETENTION_DAYS=7
+
+# For more settings, see docker/.env.example and the Docker guide. To change
+# the host's published ports in this standalone example, edit compose.yaml.
+```
+
+Set `ADMIN_PASSWORD` to a strong, unique password. This sets the game's admin
+password, not the dashboard login. If you'll manage the server from another
+machine, uncomment `PALWARDEN_WEBUI_ORIGIN_HOSTS` and replace the example values
+with the hostname or IP you'll type in your browser. Without this setting you
+can view the dashboard over the LAN, but saves and other changes are blocked.
+
+### 3. Start the server with Docker Compose
+
+From the directory containing both files, run:
 
 ```bash
-cd docker
-cp .env.example .env  # fresh installs only; keep an existing .env
-# Edit .env: set ADMIN_PASSWORD and any other settings you need.
-docker compose --profile embedded up -d --build
+docker compose pull
+docker compose up -d
 docker compose logs -f palwarden
 ```
 
-Use `--profile external` with `PALWORLD_TARGET_HOST` and the target's REST
-admin password for monitoring only. See the [Docker guide](docker/README.md)
-for both modes, ports, volumes, and configuration. Set `WEBUI_USER`, `WEBUI_PASSWORD`, and
-`WEBUI_TOKEN` in `docker/.env` if you want stable web credentials across
-recreation; keep that file private and out of version control.
+The first startup downloads the dedicated server through SteamCMD. Once it is
+ready, players connect to the host on UDP `8211` by default. Open the dashboard
+at `http://<server-ip>:8088/` from a trusted LAN, or at
+[http://localhost:8088/](http://localhost:8088/) on the Docker host. See the
+[Docker guide](docker/README.md) for web sign-in and advanced configuration.
+Keep `.env` out of version control.
 
-> [!WARNING]
-> Upgrading from an image that predates the backup volumes? [Copy the archives
-> out of the old container before recreating it](docker/README.md#upgrading-from-a-pre-volume-image-do-this-before-the-first-up).
-> If migrating an older native install, use the [legacy cutover guide](docs/palworld-service-runbook.md#18-migrating-a-bare-metal-server-to-the-container-cutover-procedure).
+**Automatic Palworld updates are enabled in this example.** Steam clients
+commonly update before a dedicated server does, leaving players unable to join
+until both versions match. Palwarden checks Steam every 30 minutes by default.
+When it needs to update a running server, it warns players, saves the world,
+and restarts the game after the update. A sleeping server stays asleep. Set
+`UPDATE_CHECK=false` if you prefer to schedule game updates yourself.
+
+To **update Palwarden**, back up your world, give players notice, then rerun
+`docker compose pull` and `docker compose up -d` during a maintenance window.
+Compose replaces the container if the image changed and keeps the named
+volumes. Do not use `docker compose down -v` to update. `latest` tracks the
+stable release; use a version tag such as `1.0.0` if you want to choose when the
+image version changes.
+
+---
 
 ## Repository layout
 
@@ -56,12 +175,13 @@ recreation; keep that file private and out of version control.
 
 ## Security notes
 
-- **Never expose the REST API (`8212`) or RCON directly to the Internet.** They
+- **Never expose the REST API (`8212`) or RCON directly to the Internet.**
   Keep REST private to the container or a trusted network; do not publish it publicly.
-- Compose publishes the web UI at `127.0.0.1:8088` by default. Reach it
-  with a tunnel: `ssh -L 8088:127.0.0.1:8088 <host>`. HTTP Basic auth is required
-  on **every** path; it is acceptable over plain HTTP only because the listener is
-  loopback-bound and the tunnel supplies the encryption.
+- The quick start publishes the dashboard on TCP `8088` on all host interfaces.
+  Restrict access to a trusted network and **do not forward `8088` from your
+  router**. Dashboard sign-in uses HTTP Basic auth; plain HTTP does not encrypt
+  credentials. For encrypted access, use an HTTPS reverse proxy or bind the
+  port to `127.0.0.1:8088:8088` and use an SSH tunnel.
 - **`/opt/palworld/restore-scratch` must stay `root:root` 0700, under the
   root-owned `/opt/palworld`.** `palworld-restore` copies an archive there and
   validates the copy, because archives in `/opt/palworld/backups` are chowned to

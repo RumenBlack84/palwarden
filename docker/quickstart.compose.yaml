@@ -1,0 +1,26 @@
+services:
+  palwarden:
+    image: ghcr.io/rumenblack84/palwarden:latest
+    restart: unless-stopped
+    stop_grace_period: 120s
+    env_file: .env
+    ports:
+      - "8211:8211/udp"
+      - "8088:8088"
+    volumes:
+      - palworld-server:/opt/palworld/server
+      - palworld-saved:/opt/palworld/server/Pal/Saved
+      - palwarden-state:/var/lib/palworld
+      - palwarden-backups:/opt/palworld/backups
+      - palwarden-config-snapshots:/opt/palworld/config-snapshots
+      - palwarden-config-backups:/opt/palworld/config-backups
+      - palwarden-ops:/var/lib/palwarden-ops
+
+volumes:
+  palworld-server:
+  palworld-saved:
+  palwarden-state:
+  palwarden-backups:
+  palwarden-config-snapshots:
+  palwarden-config-backups:
+  palwarden-ops:
