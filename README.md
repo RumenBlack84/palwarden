@@ -43,6 +43,18 @@ performance and player metrics over the server's REST API and can send daily
 Discord reports. It does not provide the dashboard, manage the game process,
 or back up the world. See the [external setup guide](docker/README.md#quick-start--external-monitor-an-existing-server).
 
+## Web UI at a glance
+
+These screenshots show embedded mode with demo data. Click any image to see it full-size.
+
+| Dashboard | Performance history |
+| --- | --- |
+| [![Dashboard showing server status and controls](docs/assets/webui/dashboard.png)](docs/assets/webui/dashboard.png) | [![Graphs of server FPS and player counts over time](docs/assets/webui/performance-history.png)](docs/assets/webui/performance-history.png) |
+| **Server settings** | **Engine.ini tuning** |
+| [![Palworld server settings editor](docs/assets/webui/server-settings.png)](docs/assets/webui/server-settings.png) | [![Engine.ini performance tuning editor](docs/assets/webui/engine-tuning.png)](docs/assets/webui/engine-tuning.png) |
+| **Backups and restore** | |
+| [![Backups panel with scheduling and restore controls](docs/assets/webui/backups.png)](docs/assets/webui/backups.png) | |
+
 ---
 
 ## Quick start: host a server
