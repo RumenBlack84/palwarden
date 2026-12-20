@@ -52,8 +52,8 @@ These screenshots show embedded mode with demo data. Click any image to see it f
 | [![Dashboard showing server status and controls](docs/assets/webui/dashboard.png)](docs/assets/webui/dashboard.png) | [![Graphs of server FPS and player counts over time](docs/assets/webui/performance-history.png)](docs/assets/webui/performance-history.png) |
 | **Server settings** | **Engine.ini tuning** |
 | [![Palworld server settings editor](docs/assets/webui/server-settings.png)](docs/assets/webui/server-settings.png) | [![Engine.ini performance tuning editor](docs/assets/webui/engine-tuning.png)](docs/assets/webui/engine-tuning.png) |
-| **Backups and restore** | |
-| [![Backups panel with scheduling and restore controls](docs/assets/webui/backups.png)](docs/assets/webui/backups.png) | |
+| **Backups and restore** | **Players** |
+| [![Backups panel with scheduling and restore controls](docs/assets/webui/backups.png)](docs/assets/webui/backups.png) | [![Players page showing demo player levels, tracked playtime, sessions, and in-game milestones](docs/assets/webui/players.png)](docs/assets/webui/players.png) |
 
 ---
 
