@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "1.0.0"
+
 BASE = ["docker", "compose", "-p", "palwarden-release-check", "-f", "compose.yaml"]
 OVERLAYS = ["-f", "compose.discord.yaml", "-f", "compose.discord.release.yaml"]
 
@@ -39,7 +39,7 @@ def mounts(service):
             for item in service["volumes"]}
 
 
-def check(directory, overlay):
+def check(directory, overlay, version):
     shutil.copyfile(ROOT / "docker/quickstart.compose.yaml", directory / "compose.yaml")
     shutil.copyfile(ROOT / "docker/compose.discord.yaml", directory / "compose.discord.yaml")
     shutil.copyfile(overlay, directory / "compose.discord.release.yaml")
@@ -49,7 +49,7 @@ def check(directory, overlay):
         env_file.write_text(sample + pin)
         refused = render(directory, *OVERLAYS)
         assert refused.returncode and "PALWARDEN_VERSION" in refused.stderr
-    env_file.write_text(sample + f"PALWARDEN_VERSION={VERSION}\n")
+    env_file.write_text(sample + f"PALWARDEN_VERSION={version}\n")
     base = services(render(directory))
     assert set(base) == {"palwarden"}
     assert base["palwarden"]["image"] == "ghcr.io/rumenblack84/palwarden:latest"
@@ -58,8 +58,8 @@ def check(directory, overlay):
     assert set(merged) == {"palwarden", "wake-bot"}
     main, bot = merged["palwarden"], merged["wake-bot"]
     assert "build" not in main and "build" not in bot, "pull-only stack must not build"
-    assert main["image"] == f"ghcr.io/rumenblack84/palwarden:{VERSION}"
-    assert bot["image"] == f"ghcr.io/rumenblack84/palwarden-discord-bot:{VERSION}"
+    assert main["image"] == f"ghcr.io/rumenblack84/palwarden:{version}"
+    assert bot["image"] == f"ghcr.io/rumenblack84/palwarden-discord-bot:{version}"
     assert main["environment"]["PALWARDEN_WAKE_ENABLED"] == "true"
     assert main["environment"]["PALWARDEN_WAKE_GUILD_ID"] == bot["environment"]["PALWARDEN_WAKE_GUILD_ID"]
     assert main["ports"] == base["palwarden"]["ports"]
@@ -79,7 +79,8 @@ def check(directory, overlay):
 def main():
     overlay = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "docker/compose.discord.release.yaml"
     with tempfile.TemporaryDirectory(prefix="palwarden-compose-") as temp:
-        check(Path(temp), overlay)
+        for version in ("1.0.0", "latest"):
+            check(Path(temp), overlay, version)
     print("Default and checkout-free Discord Compose renders passed.")
 
 

@@ -1,0 +1,13 @@
+# Keep the published Discord sidecar on the stable channel
+
+The quick start now uses `PALWARDEN_VERSION=latest` for both services. The main image's `latest` resolves to its stable `1.0.0` manifest; the public bot has `1.0.0` but no `latest`. The desired default is both `latest` images, with matched numerical tags still supported as an optional pin.
+
+## Contract
+
+- Bootstrap only `ghcr.io/rumenblack84/palwarden-discord-bot:latest` by registry-side digest promotion of the already published bot `1.0.0`; do not rebuild it. Before writing, prove both exact `1.0.0` digests and their source revision, that main `latest` still matches main `1.0.0`, and that bot `latest` is explicitly absent or already equal to the expected digest. Other results fail closed. Use a default-branch-only confirmed manual workflow, repository token with `packages: write`, and the same release concurrency group. Read back anonymously and verify existing version tags and main `latest` are unchanged. Do not edit existing releases or Git tags. No registry credentials in chat or local files.
+- Future tagged releases keep existing exact source and test gates. After both versioned images are uploaded and independently verified, promote both `latest` tags by digest and verify both before the GitHub Release job. Prefer bot first since a partial failure leaves the existing main latest channel unchanged. GHCR cannot update the two tags atomically. Log expected digests and actionable recovery instructions on partial failure; no blind re-push/rebuild of immutable version tags. Do not claim an atomic or zero-mismatch update. A numeric shared pin remains the reproducible path; pull both before recreating an existing installation, stop on pull error, and avoid upgrading during an ongoing release if matching images are important.
+- Keep explicit `PALWARDEN_VERSION` and no runtime/Compose topology changes; align current public docs and any tests that assert the old policy. No home server or live Discord changes.
+
+## Acceptance
+
+Local tests execute actual promotion control flow with isolated command stubs for preflight conflicts, promotion ordering, partial failure, and verification. Test both Compose version choices. Verify workflow expressions with actionlint and pass hosted PR checks. After the bootstrap workflow is present on the default branch and run, anonymously resolve and pull `bot:latest`, compare exact digest with `bot:1.0.0` and confirm the main and original release refs are unchanged. Distinguish tested operation from future tagged CI and live Discord. Independent specification review precedes planning; independent plan review precedes implementation.
