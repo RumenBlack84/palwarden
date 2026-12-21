@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+# Apply after the quick-start compose.yaml and compose.discord.yaml.
+# Both GHCR images must be available at the same explicit release version.
+services:
+  palwarden:
+    image: ghcr.io/rumenblack84/palwarden:${PALWARDEN_VERSION:?Set PALWARDEN_VERSION to a published version}
+  wake-bot:
+    build: !reset null
+    image: ghcr.io/rumenblack84/palwarden-discord-bot:${PALWARDEN_VERSION:?Set PALWARDEN_VERSION to a published version}

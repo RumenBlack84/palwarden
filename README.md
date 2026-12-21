@@ -182,8 +182,15 @@ To **update Palwarden**, back up your world, give players notice, then rerun
 `docker compose pull` and `docker compose up -d` during a maintenance window.
 Compose replaces the container if the image changed and keeps the named
 volumes. Do not use `docker compose down -v` to update. `latest` tracks the
-stable release; use a version tag such as `1.0.0` if you want to choose when the
-image version changes.
+stable release; use a version tag such as `1.0.0` if you want to choose when
+the image version changes.
+
+### Optional: let friends wake the server from Discord
+
+The default install does not start a bot. When both images are available for
+your release, follow the [pull-only Discord `/wake` setup](docs/discord-bot-setup.md#pull-only-setup-from-the-quick-start)
+to add the opt-in sidecar without cloning the repository. This is separate from
+the Discord webhook for reports and notifications.
 
 ---
 
