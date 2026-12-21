@@ -12,7 +12,23 @@
 # the `steam` user (uid/gid 1000). The :root tag starts as root.
 #
 # syntax=docker/dockerfile:1
-FROM cm2network/steamcmd:root
+# Pinned to the amd64 manifest digest of cm2network/steamcmd:root,
+# verified by HISTORICAL CORRESPONDENCE, not by tag trust: the three lowest
+# layers of the published ghcr.io/rumenblack84/palwarden:1.0.0 (amd64 manifest
+# of digest sha256:fdb39b9387fa5a5ae104557a778126562cd37765ff748d005a20be9339e32426)
+# are byte-identical (same digests AND sizes) to this manifest's layers
+# (sha256:206356c42440674e…, sha256:3332987338dc310a…, sha256:4f4fb700ef54461c…),
+# so this pin carries the same base filesystem that shipped in 1.0.0 — Debian 13
+# "trixie" and steam uid/gid 1000, both measured in the published artifact.
+#
+# Update policy: NEVER auto-upgrade; a bump is a reviewed change. To review one:
+#   docker buildx imagetools inspect cm2network/steamcmd:root   # current digest
+#   docker run --rm --entrypoint sh cm2network/steamcmd:root@<new-digest> \
+#     -c 'grep PRETTY /etc/os-release; id steam; getent group 10001'
+#   # expect trixie, steam 1000:1000, and no wake-connect/10001 (the build's
+#   # fail-closed identity check must stay satisfiable). Then rebuild and run
+#   # ./tests/run.sh --integration-only discord before changing the digest below.
+FROM cm2network/steamcmd:root@sha256:e6b6b3503bf0e41feafe12dc709c90151afba193e1292cac55d28a7d470b1493
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG S6_OVERLAY_VERSION=3.2.0.2
