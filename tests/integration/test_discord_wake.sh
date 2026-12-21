@@ -68,6 +68,9 @@ BOT_IMG="pw-s5a-bot-${TAG}"
 SCRATCH="${PW_S5A_SCRATCH:-$(mktemp -d "${TMPDIR:-/tmp}/pws5a.XXXXXX")}"
 mkdir -p "$SCRATCH"
 chmod 700 "$SCRATCH"
+# Ephemeral Buildx builder for the opt-in GHA cache seam (see pw_build_fixture
+# below); empty means "this run created no builder" and cleanup removes it.
+PW_CACHE_BUILDER=""
 # Whole-run bytecode prefix: host-side python (topology checks, port picker)
 # must never write __pycache__ into the repository tree.
 export PYTHONPYCACHEPREFIX="$SCRATCH/pycache"
@@ -113,6 +116,9 @@ cleanup() {
     echo "  NOTE: compose down REFUSED (unregistered project member present — it SURVIVES); own containers go through the registry" >&2
   fi
   itest_cleanup
+  if [ -n "${PW_CACHE_BUILDER:-}" ]; then
+    docker buildx rm "$PW_CACHE_BUILDER" >/dev/null 2>&1 || true
+  fi
   echo "  scratch kept: $SCRATCH"
 }
 trap cleanup EXIT
@@ -437,14 +443,65 @@ else
   fail "0: docker/discord-bot/COPYING differs from root LICENSE"
 fi
 
+# --- Opt-in Buildx GHA cache seam (CI Discord shard only) --------------------
+# PALWARDEN_DISCORD_CACHE=gha is set ONLY by the CI discord shard step. It
+# switches the two fixture builds to an EPHEMERAL docker-container builder
+# using GitHub's official Actions cache backend (type=gha): the buildx CLI
+# reads the runner's ACTIONS_RUNTIME_TOKEN/ACTIONS_RESULTS_URL from its
+# step environment. The fixture does not log it or pass it as a command-line
+# argument or build input, and fixture files cannot supply cache settings.
+# Distinct scope per image; GitHub scopes cache WRITES to the run's own git
+# ref, so PRs never read or overwrite each other's caches, and the release
+# publisher (plain docker build, never given this env) never consults them.
+# --load keeps the image under this run's unique fixture tag in the local
+# store, so tag ownership/custody through itest_track_image is unchanged.
+# Any cache-path failure (missing runner env, builder creation, or the cached
+# build itself) falls back to a CLEAN plain `docker build` — never to a stale
+# image. Unset (every local build) keeps the exact pre-existing build path.
+pw_build_fixture() { # <tag> <dockerfile-relative-to-repo> <cache-scope> <logfile>
+  local tag="$1" dfile="$2" scope="$3" log="$4"
+  if [ "${PALWARDEN_DISCORD_CACHE:-}" = "gha" ]; then
+    if [ -z "${ACTIONS_RUNTIME_TOKEN:-}" ] || [ -z "${ACTIONS_RESULTS_URL:-}" ]; then
+      echo "  cache: runner cache env not present; clean uncached build" >&2
+    else
+      local candidate="pw-s5a-cache-${TAG}-$$"
+      if [ -z "$PW_CACHE_BUILDER" ] && docker buildx create --driver docker-container --name "$candidate" >/dev/null 2>&1; then
+        PW_CACHE_BUILDER="$candidate"
+      fi
+      if [ -n "$PW_CACHE_BUILDER" ]; then
+        if docker buildx build --builder "$PW_CACHE_BUILDER" --platform linux/amd64 \
+             --cache-from "type=gha,scope=${scope},version=2,timeout=45s" \
+             --cache-to "type=gha,mode=max,scope=${scope},version=2,timeout=45s,ignore-error=true" \
+             --progress=plain --load -t "$tag" -f "$REPO/$dfile" "$REPO" \
+             > "$log" 2>&1; then
+          # Soft evidence for the hosted-run review (a warm run shows the
+          # import); never asserted — the first run on a fresh ref has
+          # nothing to import and must still pass.
+          local imp exp hits errors
+          imp=$(grep -c "importing cache manifest" "$log" 2>/dev/null || true)
+          exp=$(grep -c "exporting cache" "$log" 2>/dev/null || true)
+          hits=$(grep -c ' CACHED$' "$log" 2>/dev/null || true)
+          errors=$(grep -icE 'ERROR|failed to' "$log" 2>/dev/null || true)
+          echo "  cache: scope=${scope} import_lines=${imp:-0} export_lines=${exp:-0} cached_steps=${hits:-0} error_lines=${errors:-0}"
+          return 0
+        fi
+        echo "  cache: cached build failed for $tag; falling back to CLEAN build" >&2
+        docker buildx rm "$PW_CACHE_BUILDER" >/dev/null 2>&1 || true
+        PW_CACHE_BUILDER=""
+      fi
+    fi
+  fi
+  docker build -q -t "$tag" -f "$REPO/$dfile" "$REPO" > "$log" 2>&1
+}
+
 # --- builds (real, unique tags; never production names) -----------------------
 echo "  building main image $MAIN_IMG ..."
-docker build -q -t "$MAIN_IMG" -f "$REPO/docker/Dockerfile" "$REPO" > "$SCRATCH/build-main.log" 2>&1 \
+pw_build_fixture "$MAIN_IMG" docker/Dockerfile "palwarden-main" "$SCRATCH/build-main.log" \
   || { fail "main image build failed (see $SCRATCH/build-main.log)"; assert_report; exit 1; }
 log_owned "image $MAIN_IMG $(docker image inspect -f '{{.Id}}' "$MAIN_IMG")"
 itest_track_image "$MAIN_IMG"   # cleanup untags this run's tag only, never forces
 echo "  building bot image $BOT_IMG ..."
-docker build -q -t "$BOT_IMG" -f "$REPO/docker/discord-bot/Dockerfile" "$REPO" > "$SCRATCH/build-bot.log" 2>&1 \
+pw_build_fixture "$BOT_IMG" docker/discord-bot/Dockerfile "palwarden-discord-bot" "$SCRATCH/build-bot.log" \
   || { fail "bot image build failed (see $SCRATCH/build-bot.log)"; assert_report; exit 1; }
 log_owned "image $BOT_IMG $(docker image inspect -f '{{.Id}}' "$BOT_IMG")"
 itest_track_image "$BOT_IMG"
