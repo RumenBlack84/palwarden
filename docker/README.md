@@ -407,7 +407,8 @@ docker compose restart palwarden
 For a released install, use the
 [pull-only Discord setup](../docs/discord-bot-setup.md#pull-only-setup-from-the-quick-start):
 the front-page quick-start Compose file plus the two Discord overlays,
-with `PALWARDEN_VERSION=1.0.0` selecting both public GHCR images. The
+with `PALWARDEN_VERSION=latest` tracking both public stable images, or a
+shared version such as `1.0.0` to pin the pair. The
 `docker/compose.yaml` in a checkout is the source-build base, not the
 base file for that pull-only recipe.
 

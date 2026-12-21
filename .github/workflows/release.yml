@@ -128,7 +128,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish versioned images, verify, then promote main latest
+      - name: Publish versioned images, verify, then promote both latest tags
         run: bash .github/scripts/publish_images.sh
 
   release:

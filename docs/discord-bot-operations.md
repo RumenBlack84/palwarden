@@ -259,10 +259,13 @@ What the overlay (`docker/compose.discord.yaml`) changes:
 
 For a new installation or an existing quick-start stack, follow the
 [pull-only setup guide](discord-bot-setup.md#pull-only-setup-from-the-quick-start).
-The bot has no `latest` tag. To upgrade, back up the world, pin
-`PALWARDEN_VERSION` to a version available for both images, then use the
-same `pw_compose pull` and `pw_compose up -d --no-build --pull never`
-commands during maintenance. Do not use `down -v`.
+Use `PALWARDEN_VERSION=latest` to track the stable channel or set a shared
+numeric version for a reproducible install. GHCR updates the two `latest`
+tags separately, so they can briefly refer to different releases during
+publication. If exact matching matters, pin both with the shared version.
+To upgrade, back up the world, run `pw_compose pull`, and only if both pulls
+succeed, run `pw_compose up -d --no-build --pull never` during maintenance.
+Do not use `down -v`.
 
 ### Build from a source checkout (development)
 
@@ -705,7 +708,7 @@ clock) refuse them regardless of wall-clock edits.
 | Symptom | Cause / fix |
 |---|---|
 | bot tries to build, or Compose cannot parse `!reset` | use the quick-start base, then the two Discord overlays in §5 order, with Compose v2.26.1 or newer |
-| GHCR reports `manifest unknown` for the bot | use an exact version available for both images (such as `1.0.0`); the bot has no `latest` tag |
+| GHCR reports `manifest unknown` for the bot | check the image name, then use a published version available for both images (such as `1.0.0`) or retry once stable publication finishes |
 | entrypoint logs `PALWARDEN_WAKE_ENABLED=true requires PALWARDEN_MODE=embedded` | external mode + wake enabled is refused by design; run embedded or disable |
 | entrypoint refuses: socket dir must be `steam:wake-connect 0750` | fresh `palwarden-wake-socket` volume must inherit the image path's ownership; don't `chown -R` it, recreate the *volume* only if it was never seeded |
 | bot exits with `configuration refused (config_invalid)` | a §6 name is missing/invalid (e.g. `selected_roles` without role IDs) |

@@ -75,7 +75,16 @@ bot_digest="$(push_digest "$bot_image:$version")"
 confirm_public "$repo" "$version" "$main_digest"
 confirm_public "$bot_repo" "$version" "$bot_digest"
 
-# Promote the confirmed version by digest, rather than rebuilding. For a
-# single manifest --prefer-index=false preserves the source manifest digest.
-docker buildx imagetools create --prefer-index=false --tag "$main_image:latest" "$main_image@$main_digest"
-confirm_public "$repo" latest "$main_digest"
+printf 'Verified version %s: main=%s bot=%s\n' "$version" "$main_digest" "$bot_digest"
+
+# Promote by digest without rebuilding. GHCR aliases are not atomic; verify
+# the bot alias before moving the main channel, then check the final pair.
+if ! docker buildx imagetools create --prefer-index=false --tag "$bot_image:latest" "$bot_image@$bot_digest" ||
+   ! confirm_public "$bot_repo" latest "$bot_digest" ||
+   ! docker buildx imagetools create --prefer-index=false --tag "$main_image:latest" "$main_image@$main_digest" ||
+   ! confirm_public "$bot_repo" latest "$bot_digest" ||
+   ! confirm_public "$repo" latest "$main_digest"; then
+  printf 'Stable aliases may be out of sync. Inspect both latest tags, then complete only the missing or incorrect alias by digest: main=%s@%s bot=%s@%s. Do not rebuild or overwrite :%s.\n' \
+    "$main_image" "$main_digest" "$bot_image" "$bot_digest" "$version" >&2
+  exit 1
+fi

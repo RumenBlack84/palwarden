@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLISH = ROOT / ".github/scripts/publish_images.sh"
+BOOTSTRAP = ROOT / ".github/scripts/bootstrap_bot_latest.sh"
 SPEC = importlib.util.spec_from_file_location("registry", ROOT / ".github/scripts/ghcr_manifest.py")
 assert SPEC is not None and SPEC.loader is not None
 REGISTRY = importlib.util.module_from_spec(SPEC)
@@ -30,6 +31,8 @@ PACKAGE = "rumenblack84/palwarden-discord-bot"
 DIGEST = "sha256:" + "a" * 64
 OTHER = "sha256:" + "b" * 64
 TAG = "8.4.2"
+BOOT_MAIN = "sha256:fdb39b9387fa5a5ae104557a778126562cd37765ff748d005a20be9339e32426"
+BOOT_BOT = "sha256:1f1f3749ecd019df3ab8da6e7acb7b7f046443b889e5d13dc5bd856615f537f9"
 TOKEN = (200, None, b'{"token":"synthetic"}')
 
 
@@ -99,17 +102,33 @@ case = os.environ["CASE"]
 with open(os.environ["EVENTS"], "a") as stream:
     stream.write(json.dumps([name, *args]) + "\n")
 if name == "git":
-    print(os.environ["GITHUB_SHA"])
+    print("aac591da1af65700671b45780ac2f4dc84380780"
+          if case.startswith("bootstrap-") and case != "bootstrap-wrong-revision" else os.environ["GITHUB_SHA"])
 elif name == "python3":
     if args[0] != ".github/scripts/ghcr_manifest.py":
         sys.exit(44)
-    if len(args) == 3:
+    if case.startswith("bootstrap-"):
+        bot = args[1].endswith("-discord-bot")
+        if len(args) == 3:
+            if case in ("bootstrap-conflict", "bootstrap-current"):
+                print("conflict" if case == "bootstrap-conflict" else
+                      "sha256:1f1f3749ecd019df3ab8da6e7acb7b7f046443b889e5d13dc5bd856615f537f9")
+                sys.exit(0)
+            sys.exit(2 if case == "bootstrap-uncertain" else 3)
+        if (case == "bootstrap-main-mismatch" and not bot) or (
+                case == "bootstrap-bot-mismatch" and bot) or (
+                case == "bootstrap-readback" and bot and args[2] == "latest"):
+            sys.exit(2)
+    elif len(args) == 3:
         if case == "existing":
             print("sha256:" + "a" * 64)
             sys.exit(0)
         sys.exit(2 if case == "denied" else 3)
     if case == "readback-fail" and args[1].endswith("-discord-bot"):
         sys.exit(2)
+    if args[2] == "latest" and case in ("bot-readback", "main-readback"):
+        if args[1].endswith("-discord-bot") == (case == "bot-readback"):
+            sys.exit(2)
     print(args[-1])
 elif name == "docker":
     if args[0] == "push":
@@ -117,7 +136,11 @@ elif name == "docker":
         if case == ("push-bot-fail" if bot else "push-main-fail"):
             sys.exit(1)
         print("8.4.2: digest: sha256:" + ("b" if bot else "a") * 64 + " size: 100")
-    elif args[0] not in ("build", "buildx"):
+    elif args[0] == "buildx":
+        if case == "bootstrap-write-fail" or case == (
+                "bot-promotion" if "-discord-bot:latest" in args[-2] else "main-promotion"):
+            sys.exit(1)
+    elif args[0] != "build":
         sys.exit(44)
 elif name != "sleep":
     sys.exit(44)
@@ -125,7 +148,7 @@ elif name != "sleep":
 
 
 class PublishTests(unittest.TestCase):
-    def scenario(self, case):
+    def scenario(self, case, script=PUBLISH):
         with tempfile.TemporaryDirectory(prefix="pw-publish-test-") as temp:
             path = Path(temp)
             for name in ("git", "python3", "docker", "sleep"):
@@ -136,7 +159,7 @@ class PublishTests(unittest.TestCase):
             env = {"PATH": f"{temp}:{os.defpath}", "CASE": case, "EVENTS": str(log),
                    "GITHUB_REPOSITORY": "RumenBlack84/palwarden", "GITHUB_REF_NAME": f"v{TAG}",
                    "GITHUB_SHA": "1" * 40}
-            proc = subprocess.run(["bash", str(PUBLISH)], cwd=ROOT, env=env, text=True,
+            proc = subprocess.run(["bash", str(script)], cwd=ROOT, env=env, text=True,
                                   capture_output=True, timeout=15, check=False)
             events = [json.loads(line) for line in log.read_text().splitlines()]
             return proc, events
@@ -150,7 +173,10 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(len(pushes), 2)
         self.assertLess(max(builds), min(pushes))
         promote = next(i for i, e in enumerate(events) if e[:2] == ["docker", "buildx"])
-        self.assertIn("ghcr.io/rumenblack84/palwarden@" + DIGEST, events[promote])
+        promoted = [e[-2:] for e in events if e[:2] == ["docker", "buildx"]]
+        self.assertEqual(promoted, [[f"ghcr.io/{PACKAGE}:latest", f"ghcr.io/{PACKAGE}@{OTHER}"],
+                                    ["ghcr.io/rumenblack84/palwarden:latest",
+                                     "ghcr.io/rumenblack84/palwarden@" + DIGEST]])
         self.assertEqual([e[2:] for e in events[max(pushes)+1:promote]],
                          [["rumenblack84/palwarden", TAG, DIGEST], [PACKAGE, TAG, OTHER]])
         self.assertEqual(events[-1][2:], ["rumenblack84/palwarden", "latest", DIGEST])
@@ -164,6 +190,40 @@ class PublishTests(unittest.TestCase):
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertFalse(any(e[:2] == ["docker", "buildx"] for e in events))
                 self.assertEqual(sum(e[:2] == ["docker", "push"] for e in events), push_count)
+
+    def test_partial_promotion_requires_recovery(self):
+        for case, attempts in (("bot-promotion", 1), ("bot-readback", 1),
+                               ("main-promotion", 2), ("main-readback", 2)):
+            with self.subTest(case=case):
+                proc, events = self.scenario(case)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(sum(e[:2] == ["docker", "buildx"] for e in events), attempts)
+                self.assertIn("Do not rebuild or overwrite", proc.stderr)
+                self.assertIn(DIGEST, proc.stderr)
+                self.assertIn(OTHER, proc.stderr)
+
+    def test_bootstrap_only_changes_missing_bot_alias(self):
+        cases = (("absent", 0, 1), ("current", 0, 0), ("conflict", 1, 0),
+                 ("uncertain", 1, 0), ("main-mismatch", 2, 0),
+                 ("bot-mismatch", 2, 0), ("wrong-revision", 1, 0),
+                 ("write-fail", 1, 1), ("readback", 1, 1))
+        for case, status, count in cases:
+            with self.subTest(case=case):
+                proc, events = self.scenario(f"bootstrap-{case}", BOOTSTRAP)
+                self.assertEqual(proc.returncode, status, proc.stderr)
+                docker = [e for e in events if e[0] == "docker"]
+                self.assertEqual(len(docker), count)
+                for event in docker:
+                    self.assertEqual(event[:5], ["docker", "buildx", "imagetools", "create", "--prefer-index=false"])
+                    self.assertEqual(event[-2], f"ghcr.io/{PACKAGE}:latest")
+                    self.assertEqual(event[-1], f"ghcr.io/{PACKAGE}@{BOOT_BOT}")
+                if status == 0:
+                    checks = [["rumenblack84/palwarden", "1.0.0", BOOT_MAIN],
+                              ["rumenblack84/palwarden", "latest", BOOT_MAIN],
+                              [PACKAGE, "1.0.0", BOOT_BOT]]
+                    calls = [e[2:] for e in events if e[0] == "python3"]
+                    self.assertEqual(calls, checks + [[PACKAGE, "latest"],
+                                                    [PACKAGE, "latest", BOOT_BOT]] + checks)
 
 
 if __name__ == "__main__":
