@@ -1715,9 +1715,12 @@ sed -e 's/PALWARDEN_WAKE_BOT_WINDOW_S: "3600"/PALWARDEN_WAKE_BOT_WINDOW_S: "60"/
 CO3="docker compose --project-name $P -f $BASE -f $OVERLAY -f $FIX3"
 # The ops file is seed-once: remove it (OWN fixture volume) so the recreation
 # re-seeds KNOCK_ENABLED=false; receipts/quota live on the state volume.
+# Give this quota scenario a distinct bot label so events from earlier
+# scenarios cannot leak into its 3-request window on a faster runner.
+# Keep that same label and the same state volume across both recreations.
 docker exec -u root "$MAIN" rm -f /var/lib/palwarden-ops/palwarden.env
 pre_up_gate || { fail "14: pre-up network gate failed (unknown occupant preserved; refusing to attach)"; assert_report; exit 1; }
-$CO3 up -d --force-recreate >"$SCRATCH/up14.log" 2>&1 \
+PALWARDEN_WAKE_BOT_ID=fixture-quota-14 $CO3 up -d --force-recreate >"$SCRATCH/up14.log" 2>&1 \
   || { fail "14: quota recreate failed: $(cat "$SCRATCH/up14.log")"; assert_report; exit 1; }
 track_stack   # new container incarnation; volumes/networks re-verified same
 wait_svc "$MAIN" palworld-server up 180 || fail "14: main did not boot"
@@ -1772,7 +1775,7 @@ dup14="$(docker exec "$BOT" python3 /fixtures/wake_probe.py single 5400000000000
 assert_contains "$dup14" "receipt=$r14a" "14: identical replay returns the same receipt even with the aggregate quota full"
 # Force recreation with the SAME volumes: quota and replay continuity.
 pre_up_gate || { fail "14: pre-up network gate failed before recreate-2 (unknown occupant preserved)"; assert_report; exit 1; }
-$CO3 up -d --force-recreate >"$SCRATCH/up14b.log" 2>&1 \
+PALWARDEN_WAKE_BOT_ID=fixture-quota-14 $CO3 up -d --force-recreate >"$SCRATCH/up14b.log" 2>&1 \
   || fail "14: quota recreate-2 failed"
 track_stack   # new container incarnation; volumes/networks re-verified same
 wait_svc "$MAIN" palworld-server up 180 || fail "14: main did not boot (recreate-2)"

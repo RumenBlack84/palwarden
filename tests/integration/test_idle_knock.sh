@@ -65,6 +65,29 @@ udp_send() { python3 -c "import socket,sys; s=socket.socket(socket.AF_INET,socke
 port_holders() { docker exec -u root "$1" python3 -c 'import subprocess,re,sys
 out=subprocess.run(["ss","-lunp"],capture_output=True,text=True).stdout
 print(" ".join(l for l in out.splitlines() if re.search(r":"+sys.argv[1]+r"\s", l)))' "$2" 2>/dev/null || true; }
+# ss -p can hide other users' process IDs on hosted Docker. As the game
+# user, match the supervised process's file descriptors to the kernel's
+# UDP entries and refuse any additional socket bound to the same port.
+game_owns_udp() { docker exec -u steam "$1" python3 -c '
+from pathlib import Path
+import sys
+
+pid, port = sys.argv[1], int(sys.argv[2])
+bound = []
+for table in ("udp", "udp6"):
+    for row in Path(f"/proc/net/{table}").read_text().splitlines()[1:]:
+        fields = row.split()
+        if int(fields[1].rsplit(":", 1)[1], 16) == port:
+            bound.append(f"socket:[{fields[9]}]")
+if len(bound) != 1:
+    sys.exit(1)
+for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+    try:
+        if str(descriptor.readlink()) == bound[0]:
+            sys.exit(0)
+    except FileNotFoundError:
+        continue
+sys.exit(1)' "$2" "$3" 2>/dev/null; }
 webui_creds() { # name -> sets WU WP WT
   WU="$(docker exec "$1" sed -n 's/^WEBUI_USER="\(.*\)"$/\1/p' /etc/palworld/webui.env)"
   WP="$(docker exec "$1" sed -n 's/^WEBUI_PASSWORD="\(.*\)"$/\1/p' /etc/palworld/webui.env)"
@@ -188,8 +211,7 @@ ok=0; game_pid=""; holders=""
 for _ in $(seq 1 30); do
   game_pid="$(docker exec -u root "$C" s6-svstat /run/service/palworld-server 2>/dev/null | sed -n 's/.*pid \([0-9]*\).*/\1/p')"
   holders="$(port_holders "$C" 8211)"
-  if [ -n "$game_pid" ] && printf '%s' "$holders" | grep -q "pid=${game_pid}[,)]" \
-      && ! knock_holds "$C" \
+  if [ -n "$game_pid" ] && game_owns_udp "$C" "$game_pid" 8211 \
       && api "$C" --fail --max-time 2 -u "admin:$PW_IT" http://127.0.0.1:8212/v1/api/info | grep -q servername; then
     ok=1; break
   fi
