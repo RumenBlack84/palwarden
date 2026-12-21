@@ -120,17 +120,18 @@ jobs:
     needs: [classify, integration_discord, integration_idle, integration_core]
     runs-on: ubuntu-latest
     steps:
+      - name: Reject cancelled workflows
+        if: cancelled()
+        run: exit 1
       - name: Require every integration shard to succeed
         env:
           CLASS_RESULT: ${{ needs.classify.result }}
           CLASS_MODE: ${{ needs.classify.outputs.mode }}
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           DISCORD_RESULT: ${{ needs.integration_discord.result }}
           IDLE_RESULT: ${{ needs.integration_idle.result }}
           CORE_RESULT: ${{ needs.integration_core.result }}
         run: |
           printf 'Integration results: discord=%s idle=%s core=%s\n' "$DISCORD_RESULT" "$IDLE_RESULT" "$CORE_RESULT"
-          [[ "$WORKFLOW_CANCELLED" == false ]] || exit 1
           if [[ "$CLASS_RESULT" == success && "$CLASS_MODE" == docs ]]; then
             [[ "$DISCORD_RESULT" == skipped && "$IDLE_RESULT" == skipped && "$CORE_RESULT" == skipped ]] || exit 1
             printf 'Docker runtime bypassed for docs-only changes.\n'

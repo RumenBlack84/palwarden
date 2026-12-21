@@ -47,20 +47,21 @@ for filename in ('ci.yml', 'release.yml'):
     script = re.search(r'^        run: \|\n((?:          .*\n?)+)', gate, re.M).group(1)
     script = '\n'.join(line[10:] for line in script.splitlines())
     states = ('success', 'failure', 'cancelled', 'skipped')
-    modes = itertools.product(states, ('docs', 'full', ''), ('true', 'false')) if ci else [('success', 'full', 'false')]
-    for status, mode, cancelled in modes:
+    modes = itertools.product(states, ('docs', 'full', '')) if ci else [('success', 'full')]
+    for status, mode in modes:
         expected = 'skipped' if ci and status == 'success' and mode == 'docs' else 'success'
         for results in itertools.product(states, repeat=3):
-            env = dict(os.environ, CLASS_RESULT=status, CLASS_MODE=mode, WORKFLOW_CANCELLED=cancelled,
+            env = dict(os.environ, CLASS_RESULT=status, CLASS_MODE=mode,
                        **{f'{s.upper()}_RESULT': r for s, r in zip(shards.values(), results)})
             result = subprocess.run(['bash', '-e', '-u', '-o', 'pipefail'], input=script,
                                     text=True, env=env, capture_output=True)
-            assert (result.returncode == 0) == (cancelled == 'false' and all(r == expected for r in results)), (filename, status, mode, cancelled, results)
+            assert (result.returncode == 0) == all(r == expected for r in results), (filename, status, mode, results)
     unit = workflow['unit']
     assert 'name: Unit tests' in unit
     assert 'setup-node@v4' in unit and "node-version: '20'" in unit
     assert 'run: ./tests/run.sh' in unit
     if filename == 'ci.yml':
+        assert '- name: Reject cancelled workflows\n        if: cancelled()\n        run: exit 1' in gate
         classifier = workflow['classify']
         assert 'github.event_name == \'pull_request\'' in classifier
         assert 'fetch-depth: 0' in classifier and 'persist-credentials: false' in classifier
