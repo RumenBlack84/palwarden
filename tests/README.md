@@ -5,12 +5,16 @@ Dependency-free test suites for palwarden.
 ```bash
 ./tests/run.sh                 # unit tests only (fast, no docker)
 ./tests/run.sh --integration   # unit + docker integration tests
+./tests/run.sh --integration-only discord  # or idle or core; no unit tests
 RUN_INTEGRATION=1 ./tests/run.sh
 ./tests/lint.sh                # shellcheck (via docker if not installed) + python
 ```
 
-CI (`.github/workflows/ci.yml`) runs `lint.sh`, the unit tests, and the
-integration tests as separate jobs on every push / PR.
+PR and `master` CI run lint and both README/Compose example checks.
+Runtime CI runs units once and the three Docker integration shards in
+parallel. Verified docs-only PRs skip the runtime suites; mixed changes,
+uncertain diffs and `master` pushes do not. Release tags run the full unit
+and Docker integration set before publishing images.
 
 The restore unit suites check real filesystem permissions. If your normal
 `TMPDIR` has a group-writable or otherwise untrusted ancestor, set

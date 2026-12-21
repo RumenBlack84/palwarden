@@ -404,6 +404,13 @@ docker compose restart palwarden
 
 ### Discord `/wake` sidecar (optional)
 
+For a released install, use the
+[pull-only Discord setup](../docs/discord-bot-setup.md#pull-only-setup-from-the-quick-start):
+the front-page quick-start Compose file plus the two Discord overlays,
+with `PALWARDEN_VERSION=1.0.0` selecting both public GHCR images. The
+`docker/compose.yaml` in a checkout is the source-build base, not the
+base file for that pull-only recipe.
+
 Including `compose.discord.yaml` is the opt-in — a second container
 (`wake-bot`, hash-pinned `discord.py` 2.7.1, uid 10001, read-only rootfs,
 outbound-only on a bot-private bridge) plus the embedded `wake-api` daemon.

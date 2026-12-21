@@ -589,10 +589,9 @@ The `jobd` s6 service runs it as root (see
 
 ## Discord wake (optional, container-only)
 
-Two programs exist only for the optional Discord `/wake` feature (overlay
-`docker/compose.discord.yaml`; full operator guide:
-[`discord-bot-setup.md`](discord-bot-setup.md)). Neither runs unless the
-feature is opted in.
+Two programs implement the optional Discord `/wake` feature. To deploy the
+matching public images, use the [pull-only setup](discord-bot-setup.md#pull-only-setup-from-the-quick-start).
+Neither program runs unless the feature is opted in.
 
 ### `palwarden-waked`
 `/usr/local/sbin/palwarden-waked` (inside the container; s6 service `wake-api`)

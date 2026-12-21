@@ -36,6 +36,10 @@ release pipeline; this file is the curated, in-repo history.
 
 ### Upgrade notes
 
+- The optional Discord bot image is also available at
+  `ghcr.io/rumenblack84/palwarden-discord-bot:1.0.0` (published after the
+  tag). Follow the [pull-only `/wake` guide](docs/discord-bot-setup.md#pull-only-setup-from-the-quick-start)
+  to install matching images without a checkout.
 - Back up the world and configuration before upgrading. Rolling back the
   Palwarden Docker image is not a Palworld game-version downgrade.
 
