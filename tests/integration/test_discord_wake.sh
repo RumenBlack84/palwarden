@@ -157,6 +157,28 @@ wait_svc() { # container svc up|down deadline_s
   local i=0; until [ "$(docker exec "$1" s6-svstat /run/service/"$2" 2>/dev/null | awk '{print $1}')" = "$3" ]; do
     i=$((i+1)); [ "$i" -gt "$4" ] && return 1; sleep 1; done; }
 game_starts() { docker logs "$1" 2>&1 | grep -c "dedicated server running"; }
+# Readiness is an authenticated response from the endpoint the scenario needs,
+# not elapsed startup padding. Keep retries and each client call bounded; on
+# failure print only the action/error class, never credentials or response bodies.
+wait_rest() { # container info|metrics (30s elapsed budget inside the container)
+  docker exec "$1" python3 -c '
+import subprocess, sys, time
+end = time.monotonic() + 30
+last = "not_attempted"
+while time.monotonic() < end:
+    try:
+        result = subprocess.run(["palworld-api", sys.argv[1]], capture_output=True,
+                                timeout=max(0.001, min(5, end - time.monotonic())))
+        if result.returncode == 0:
+            print("REST_READY action=" + sys.argv[1])
+            sys.exit(0)
+        last = "client_rc=%d" % result.returncode
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        last = type(exc).__name__
+    time.sleep(min(0.25, max(0, end - time.monotonic())))
+print("REST_TIMEOUT action=%s last=%s" % (sys.argv[1], last), file=sys.stderr)
+sys.exit(1)' "$2"
+}
 
 # --- fixtures copied to private scratch (never writable-bound from repo) -----
 cp -a "$REPO/tests/fixtures/fake-server" "$FAKE"
@@ -774,7 +796,7 @@ fi
 # =============================================================================
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
 docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
-sleep 2
+wait_rest "$MAIN" info || { fail "5: REST stub info endpoint never ready"; assert_report; exit 1; }
 base_starts="$(game_starts "$MAIN")"
 if [ "$base_starts" -ge 1 ]; then
   pass "5: baseline boot start counted ($base_starts)"
@@ -1078,7 +1100,7 @@ except Exception as e:
 assert_contains "$main_panel" "HTTP" "8: panel is LIVE inside main (positive control)"
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
 docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
-sleep 2
+wait_rest "$MAIN" metrics || { fail "8: REST stub metrics endpoint never ready"; assert_report; exit 1; }
 docker exec "$MAIN" palworld-api metrics >"$SCRATCH/metrics8.log" 2>&1; api8_rc=$?
 assert_eq "$api8_rc" "0" "8: REST is LIVE inside main via the real REST client (positive control)"
 # Denied from the bot context (bounded 3s probes, own services only):
@@ -1141,7 +1163,29 @@ fi
 wait_svc "$MAIN" palworld-server down 90 || fail "9: server did not stop"
 printf '%s\n' "$PW_IT" | docker exec -i "$BOT" sh -c 'umask 077; cat > /tmp/s9'
 docker exec -d "$BOT" sh -c 'python3 /fixtures/sentinel_rest.py < /tmp/s9 >/tmp/imp.log 2>&1'
-sleep 2
+# The ready log is printed BEFORE bind in sentinel_rest.py. Probe its actual
+# listener via the uncounted stats endpoint, preserving the capture counts.
+if ! docker exec "$BOT" python3 -c '
+import json, sys, time, urllib.request
+end = time.monotonic() + 30
+last = "not_attempted"
+while time.monotonic() < end:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8212/__stats",
+                timeout=max(0.001, min(1, end - time.monotonic()))) as response:
+            stats = json.load(response)
+        if stats == {"requests": 0, "matches": 0}:
+            print("IMPERSONATOR_LISTENER_READY")
+            sys.exit(0)
+        last = "unexpected_stats"
+    except (OSError, ValueError) as exc:
+        last = type(exc).__name__
+    time.sleep(min(0.25, max(0, end - time.monotonic())))
+print("IMPERSONATOR_LISTENER_TIMEOUT last=" + last, file=sys.stderr)
+sys.exit(1)'; then
+  fail "9: impersonator listener never answered clean initial stats"
+  assert_report; exit 1
+fi
 imp_ready="$(docker exec "$BOT" cat /tmp/imp.log 2>/dev/null)"
 assert_contains "$imp_ready" "IMPERSONATOR_READY" "9: impersonator live inside the sidecar at the REST port"
 assert_contains "$imp_ready" "uid=10001" "9: impersonator runs as the actual bot uid"
@@ -1269,7 +1313,7 @@ assert_rc 0 docker exec "$MAIN" grep -Fxq 'KNOCK_ENABLED="true"' /var/lib/palwar
 assert_eq "$(svc_state "$MAIN" palworld-knock)" "down" "10: s6 keeps UDP knock stopped with Discord wake enabled"
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
 docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
-sleep 2
+wait_rest "$MAIN" info || { fail "10: REST stub info endpoint never ready"; assert_report; exit 1; }
 
 # =============================================================================
 # S5b scenario 11 — real multi-controller lifecycle matrix (spec 10.4: the
@@ -1682,7 +1726,7 @@ BOOT_AFTER="$(docker exec "$MAIN" cat /proc/sys/kernel/random/boot_id)"
 assert_eq "$BOOT_AFTER" "$BOOT_BEFORE" "14: force recreation is NOT a kernel boot (boot id unchanged, honestly labeled)"
 docker cp "$STUB" "$MAIN":/stub.py >/dev/null
 docker exec -d "$MAIN" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
-sleep 2
+wait_rest "$MAIN" info || { fail "14: REST stub info endpoint never ready"; assert_report; exit 1; }
 stop_game
 s14="$(game_starts "$MAIN")"
 # Two DISTINCT users concurrently while down: both reserve their own quota

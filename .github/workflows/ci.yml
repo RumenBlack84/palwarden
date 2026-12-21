@@ -2,9 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Brian Grant
 name: CI
 
-# push is scoped to master (not removed): PR branches get their run from the
-# pull_request trigger alone — a bare `push:` made every PR branch run CI
-# twice — while master keeps a post-merge run so the README badge stays live.
+# PR branches run on pull_request only; master retains its post-merge badge run.
 on:
   push:
     branches: [master]
@@ -20,8 +18,7 @@ jobs:
         run: python3 tests/check_quickstart_examples.py
       - name: Check checkout-free Discord Compose
         run: python3 tests/check_discord_release_compose.py
-      # No shellcheck install: tests/lint.sh runs a pinned shellcheck image so
-      # CI and local results cannot diverge on version.
+      # tests/lint.sh uses the pinned shellcheck image.
       - name: Lint
         run: ./tests/lint.sh
 
@@ -30,32 +27,58 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # node is not optional in CI: test_webui_jobs.sh executes the web UI's own
-      # collectSettings() under it, and fails rather than skips when it is
-      # missing (see the $CI branch there). Pinned so a runner image change
-      # cannot move it silently.
+      # test_webui_jobs.sh requires Node in CI to exercise collectSettings().
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
       - name: Run unit tests
         run: ./tests/run.sh
 
-  integration:
-    name: Integration tests (Docker)
+  integration_discord:
+    name: Docker integration (discord)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # --integration runs the unit suite too, so this job needs node for the
-      # same reason the unit job does.
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-      # ubuntu-latest runners have Docker preinstalled. The integration suite
-      # builds the image and runs container scenarios with dummy servers + a
-      # fake SteamCMD — it does NOT download the real ~5GB game.
-      - name: Run unit + integration tests
+      - name: Run discord integration shard
         run: |
-          # Docker fixtures require a private scratch root, not host /tmp.
+          # Each runner gets its own short, private fixture scratch root.
           TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
           export TMPDIR
-          ./tests/run.sh --integration
+          ./tests/run.sh --integration-only discord
+
+  integration_idle:
+    name: Docker integration (idle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run idle integration shard
+        run: |
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
+          export TMPDIR
+          ./tests/run.sh --integration-only idle
+
+  integration_core:
+    name: Docker integration (core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run core integration shard
+        run: |
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
+          export TMPDIR
+          ./tests/run.sh --integration-only core
+
+  integration:
+    name: Integration tests (Docker)
+    if: always()
+    needs: [integration_discord, integration_idle, integration_core]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every integration shard to succeed
+        env:
+          DISCORD_RESULT: ${{ needs.integration_discord.result }}
+          IDLE_RESULT: ${{ needs.integration_idle.result }}
+          CORE_RESULT: ${{ needs.integration_core.result }}
+        run: |
+          printf 'Integration results: discord=%s idle=%s core=%s\n' "$DISCORD_RESULT" "$IDLE_RESULT" "$CORE_RESULT"
+          [[ "$DISCORD_RESULT" == success && "$IDLE_RESULT" == success && "$CORE_RESULT" == success ]]

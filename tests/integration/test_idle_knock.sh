@@ -181,9 +181,22 @@ for _ in $(seq 1 60); do
 done
 if [ "$ok" = 1 ]; then pass "2: UDP knock on the host port woke the server"
 else fail "2: UDP knock did not wake the server"; fi
-docker exec "$C" sh -c 'sleep 6'   # readiness + game bind settle
-if knock_holds "$C"; then fail "2: knock kept the port after the wake"
-else pass "2: the woken game owns UDP 8211 again"; fi
+# Positive ownership, not just absence of the knock PID: s6 supervises the
+# fake game directly, so its live PID must appear as the UDP 8211 holder.
+# This is an iteration bound (30 probes, each REST call capped at 2s).
+ok=0; game_pid=""; holders=""
+for _ in $(seq 1 30); do
+  game_pid="$(docker exec -u root "$C" s6-svstat /run/service/palworld-server 2>/dev/null | sed -n 's/.*pid \([0-9]*\).*/\1/p')"
+  holders="$(port_holders "$C" 8211)"
+  if [ -n "$game_pid" ] && printf '%s' "$holders" | grep -q "pid=${game_pid}[,)]" \
+      && ! knock_holds "$C" \
+      && api "$C" --fail --max-time 2 -u "admin:$PW_IT" http://127.0.0.1:8212/v1/api/info | grep -q servername; then
+    ok=1; break
+  fi
+  sleep 0.5
+done
+if [ "$ok" = 1 ]; then pass "2: the woken game owns UDP 8211 again and REST info answers"
+else fail "2: wake readiness never observed (game_pid=$game_pid; UDP holders=$holders; service=$(svc_state "$C" palworld-server))"; fi
 assert_contains "$(docker logs "$C" 2>&1)" "wake started" "2: the wake is recorded in the service log"
 
 # =============================================================================

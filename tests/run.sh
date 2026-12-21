@@ -6,6 +6,7 @@
 #
 #   ./tests/run.sh              # unit tests only
 #   ./tests/run.sh --integration# unit + docker integration tests
+#   ./tests/run.sh --integration-only <discord|idle|core> # Docker shard, no units
 #   ./tests/run.sh --live       # + suites against a REAL Palworld server
 #   ./tests/run.sh --reset-world# wipe the live testbed's world, then exit
 #   RUN_INTEGRATION=1 ./tests/run.sh
@@ -20,26 +21,70 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 
 want_integration=0
 [[ "${RUN_INTEGRATION:-0}" == "1" ]] && want_integration=1
-for a in "$@"; do [[ "$a" == "--integration" ]] && want_integration=1; done
-
 want_live=0
 [[ "${RUN_LIVE:-0}" == "1" ]] && want_live=1
-for a in "$@"; do [[ "$a" == "--live" ]] && want_live=1; done
+shard=''
+reset_world=0
+usage_error() { echo "runner: $*" >&2; exit 2; }
+while [[ "$#" -gt 0 ]]; do
+  case "$1" in
+    --integration) want_integration=1 ;;
+    --live) want_live=1 ;;
+    --reset-world) reset_world=1 ;;
+    --integration-only)
+      [[ -z "$shard" && "$#" -ge 2 ]] || usage_error 'supply one integration shard'
+      shard="$2"
+      case "$shard" in discord|idle|core) ;; *) usage_error "unknown shard: $shard" ;; esac
+      shift ;;
+    *) usage_error "unknown option: $1" ;;
+  esac
+  shift
+done
+if [[ -n "$shard" ]]; then
+  [[ "$want_integration$want_live$reset_world" == 000 ]] || usage_error '--integration-only cannot be combined with other modes'
+  command -v docker >/dev/null 2>&1 || usage_error 'docker required for --integration-only'
+  want_integration=1
+fi
+
+# The sole shard inventory, shared by CI and release. Validate both directions:
+# a newly discovered suite or a missing/duplicate assignment must fail closed.
+declare -A suite_shard=()
+selected=()
+if [[ "$want_integration" == 1 && "$reset_world" == 0 ]]; then
+  for group in discord idle core; do
+    case "$group" in
+      discord) suites=(test_discord_wake.sh) ;;
+      idle) suites=(test_idle_knock.sh) ;;
+      core) suites=(test_docker.sh test_persistence.sh test_update_apply.sh) ;;
+    esac
+    for suite in "${suites[@]}"; do
+      [[ -z "${suite_shard[$suite]-}" ]] || usage_error "duplicate suite: $suite"
+      [[ -f "$DIR/integration/$suite" ]] || usage_error "missing suite: $suite"
+      suite_shard[$suite]="$group"
+    done
+  done
+  for f in "$DIR"/integration/test_*.sh; do
+    [[ -e "$f" ]] || continue
+    suite="${f##*/}"
+    [[ -n "${suite_shard[$suite]-}" ]] || usage_error "unassigned integration suite: $suite"
+    if [[ -z "$shard" || "${suite_shard[$suite]}" == "$shard" ]]; then
+      selected+=("$f")
+    fi
+  done
+fi
 
 # --reset-world is the live tier's escape hatch, not a test mode: world drift is
 # accepted there, so the only recovery needed is throwing the cheap half away and
 # keeping the expensive install. It runs the guard first (so it can never fire at an
 # unmarked directory) and exits without running any suite, because mixing a
 # destructive reset into a test run is how someone loses a world they meant to keep.
-for a in "$@"; do
-  if [[ "$a" == "--reset-world" ]]; then
-    # shellcheck source=tests/live/lib/testbed.sh
-    source "$DIR/live/lib/testbed.sh"
-    live_require_testbed
-    live_reset_world
-    exit 0
-  fi
-done
+if [[ "$reset_world" == 1 ]]; then
+  # shellcheck source=tests/live/lib/testbed.sh
+  source "$DIR/live/lib/testbed.sh"
+  live_require_testbed
+  live_reset_world
+  exit 0
+fi
 
 failed=0
 run_file() {
@@ -48,22 +93,28 @@ run_file() {
   if bash "$f"; then :; else failed=1; echo "  -> FAILED"; fi
 }
 
-echo "### unit tests ###"
-for f in "$DIR"/unit/test_*.sh; do
-  [[ -e "$f" ]] || continue
-  run_file "$f"
-done
+if [[ -z "$shard" ]]; then
+  echo "### unit tests ###"
+  for f in "$DIR"/unit/test_*.sh; do
+    [[ -e "$f" ]] || continue
+    run_file "$f"
+  done
+fi
 
 if [[ "$want_integration" == "1" ]]; then
   echo
   echo "### integration tests ###"
   if command -v docker >/dev/null 2>&1; then
-    for f in "$DIR"/integration/test_*.sh; do
-      [[ -e "$f" ]] || continue
+    for f in "${selected[@]}"; do
       run_file "$f"
     done
   else
-    echo "docker not available — skipping integration tests"
+    if [[ -n "$shard" ]]; then
+      echo 'docker required for --integration-only' >&2
+      failed=1
+    else
+      echo "docker not available — skipping integration tests"
+    fi
   fi
 else
   echo
