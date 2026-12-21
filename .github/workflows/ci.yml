@@ -9,6 +9,38 @@ on:
   pull_request:
 
 jobs:
+  classify:
+    name: Classify pull request changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      mode: ${{ steps.diff.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The event merge commit brings in both parents, even for forks.
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify using trusted base code
+        id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -o pipefail
+          mode=full
+          # Missing trusted classifier or commits during rollout means full CI.
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] \
+              && candidate=$(git show "$BASE:.github/scripts/classify_ci.py" | python3 -I - "$GITHUB_EVENT_NAME" "$BASE" "$HEAD") \
+              && [[ "$candidate" == docs ]]; then
+            mode=docs
+          fi
+          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+          printf 'CI mode: %s\n' "$mode"
+
   lint:
     name: Lint (shellcheck + python)
     runs-on: ubuntu-latest
@@ -24,18 +56,28 @@ jobs:
 
   unit:
     name: Unit tests
+    needs: classify
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
+      - name: Report docs-only runtime bypass
+        if: needs.classify.result == 'success' && needs.classify.outputs.mode == 'docs'
+        run: printf 'Unit runtime bypassed for docs-only changes.\n'
       - uses: actions/checkout@v4
+        if: needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs'
       # test_webui_jobs.sh requires Node in CI to exercise collectSettings().
       - uses: actions/setup-node@v4
+        if: needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs'
         with:
           node-version: '20'
       - name: Run unit tests
+        if: needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs'
         run: ./tests/run.sh
 
   integration_discord:
     name: Docker integration (discord)
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +90,8 @@ jobs:
 
   integration_idle:
     name: Docker integration (idle)
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +103,8 @@ jobs:
 
   integration_core:
     name: Docker integration (core)
+    needs: classify
+    if: ${{ !cancelled() && (needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -71,14 +117,23 @@ jobs:
   integration:
     name: Integration tests (Docker)
     if: always()
-    needs: [integration_discord, integration_idle, integration_core]
+    needs: [classify, integration_discord, integration_idle, integration_core]
     runs-on: ubuntu-latest
     steps:
       - name: Require every integration shard to succeed
         env:
+          CLASS_RESULT: ${{ needs.classify.result }}
+          CLASS_MODE: ${{ needs.classify.outputs.mode }}
+          WORKFLOW_CANCELLED: ${{ cancelled() }}
           DISCORD_RESULT: ${{ needs.integration_discord.result }}
           IDLE_RESULT: ${{ needs.integration_idle.result }}
           CORE_RESULT: ${{ needs.integration_core.result }}
         run: |
           printf 'Integration results: discord=%s idle=%s core=%s\n' "$DISCORD_RESULT" "$IDLE_RESULT" "$CORE_RESULT"
+          [[ "$WORKFLOW_CANCELLED" == false ]] || exit 1
+          if [[ "$CLASS_RESULT" == success && "$CLASS_MODE" == docs ]]; then
+            [[ "$DISCORD_RESULT" == skipped && "$IDLE_RESULT" == skipped && "$CORE_RESULT" == skipped ]] || exit 1
+            printf 'Docker runtime bypassed for docs-only changes.\n'
+            exit 0
+          fi
           [[ "$DISCORD_RESULT" == success && "$IDLE_RESULT" == success && "$CORE_RESULT" == success ]]

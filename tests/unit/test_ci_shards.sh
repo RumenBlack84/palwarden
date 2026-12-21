@@ -40,22 +40,37 @@ for filename in ('ci.yml', 'release.yml'):
     gate = workflow['integration']
     assert 'name: Integration tests (Docker)' in gate
     assert re.search(r'^    if: (?:\$\{\{ )?always\(\)', gate, re.M)
-    assert needs(gate) == set(shards), (filename, needs(gate))
+    ci = filename == 'ci.yml'
+    assert needs(gate) == set(shards) | ({'classify'} if ci else set()), (filename, needs(gate))
     for job, shard in shards.items():
         assert f'{shard.upper()}_RESULT: ${{{{ needs.{job}.result }}}}' in gate
     script = re.search(r'^        run: \|\n((?:          .*\n?)+)', gate, re.M).group(1)
     script = '\n'.join(line[10:] for line in script.splitlines())
-    for results in itertools.product(('success', 'failure', 'cancelled', 'skipped'), repeat=3):
-        env = dict(os.environ, **{f'{s.upper()}_RESULT': r
-                                  for s, r in zip(shards.values(), results)})
-        result = subprocess.run(['bash', '-e', '-u', '-o', 'pipefail'], input=script,
-                                text=True, env=env, capture_output=True)
-        assert (result.returncode == 0) == all(r == 'success' for r in results), (filename, results)
+    states = ('success', 'failure', 'cancelled', 'skipped')
+    modes = itertools.product(states, ('docs', 'full', ''), ('true', 'false')) if ci else [('success', 'full', 'false')]
+    for status, mode, cancelled in modes:
+        expected = 'skipped' if ci and status == 'success' and mode == 'docs' else 'success'
+        for results in itertools.product(states, repeat=3):
+            env = dict(os.environ, CLASS_RESULT=status, CLASS_MODE=mode, WORKFLOW_CANCELLED=cancelled,
+                       **{f'{s.upper()}_RESULT': r for s, r in zip(shards.values(), results)})
+            result = subprocess.run(['bash', '-e', '-u', '-o', 'pipefail'], input=script,
+                                    text=True, env=env, capture_output=True)
+            assert (result.returncode == 0) == (cancelled == 'false' and all(r == expected for r in results)), (filename, status, mode, cancelled, results)
     unit = workflow['unit']
     assert 'name: Unit tests' in unit
     assert 'setup-node@v4' in unit and "node-version: '20'" in unit
     assert 'run: ./tests/run.sh' in unit
     if filename == 'ci.yml':
+        classifier = workflow['classify']
+        assert 'github.event_name == \'pull_request\'' in classifier
+        assert 'fetch-depth: 0' in classifier and 'persist-credentials: false' in classifier
+        assert 'git show "$BASE:.github/scripts/classify_ci.py" | python3 -I -' in classifier
+        fallback = "needs.classify.result != 'success' || needs.classify.outputs.mode != 'docs'"
+        assert needs(unit) == {'classify'} and 'if: ${{ !cancelled() }}' in unit
+        assert unit.count(f'if: {fallback}') == 3
+        for job in shards:
+            assert needs(workflow[job]) == {'classify'}
+            assert 'if: ${{ !cancelled() && (' + fallback + ') }}' in workflow[job]
         lint = workflow['lint']
         assert 'name: Lint (shellcheck + python)' in lint
         for check in ('tests/check_quickstart_examples.py',
@@ -80,7 +95,7 @@ for filename in ('ci.yml', 'release.yml'):
         assert needs(workflow['release']) == {'tests', 'docker'}
         assert 'bash .github/scripts/publish_images.sh' in workflow['docker']
         assert '--verify-tag' in workflow['release']
-print('workflow source contracts and 144 aggregate status combinations passed')
+print('workflow source contracts and aggregate status combinations passed')
 PY
 rc=$?
 assert_eq "$rc" 0 'CI/release shard and fail-closed aggregate contracts'
