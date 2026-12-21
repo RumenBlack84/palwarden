@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  tests:
-    name: Unit + integration tests
+  unit:
+    name: Unit tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,14 +41,73 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           grep -qE "^## \[${version}\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md \
             || { echo "::error::CHANGELOG.md has no '## [${version}] - YYYY-MM-DD' section. Add it on master, merge, then re-tag."; exit 1; }
-      - name: Run unit + integration tests
-        run: |
-          # Docker fixtures require a private scratch root, not host /tmp.
-          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
-          export TMPDIR
-          ./tests/run.sh --integration
+      - name: Run unit tests
+        run: ./tests/run.sh
       - name: Check checkout-free Discord Compose
         run: python3 tests/check_discord_release_compose.py
+
+  integration_discord:
+    name: Docker integration (discord)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run discord integration shard
+        run: |
+          # Each runner gets its own short, private fixture scratch root.
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
+          export TMPDIR
+          ./tests/run.sh --integration-only discord
+
+  integration_idle:
+    name: Docker integration (idle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run idle integration shard
+        run: |
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
+          export TMPDIR
+          ./tests/run.sh --integration-only idle
+
+  integration_core:
+    name: Docker integration (core)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run core integration shard
+        run: |
+          TMPDIR="$(mktemp -d "${RUNNER_TEMP:?}/pw.XXXXXX")"
+          export TMPDIR
+          ./tests/run.sh --integration-only core
+
+  integration:
+    name: Integration tests (Docker)
+    if: always()
+    needs: [integration_discord, integration_idle, integration_core]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every integration shard to succeed
+        env:
+          DISCORD_RESULT: ${{ needs.integration_discord.result }}
+          IDLE_RESULT: ${{ needs.integration_idle.result }}
+          CORE_RESULT: ${{ needs.integration_core.result }}
+        run: |
+          printf 'Integration results: discord=%s idle=%s core=%s\n' "$DISCORD_RESULT" "$IDLE_RESULT" "$CORE_RESULT"
+          [[ "$DISCORD_RESULT" == success && "$IDLE_RESULT" == success && "$CORE_RESULT" == success ]]
+
+  tests:
+    name: Unit + integration tests
+    if: always()
+    needs: [unit, integration]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require units and integration before publication
+        env:
+          UNIT_RESULT: ${{ needs.unit.result }}
+          INTEGRATION_RESULT: ${{ needs.integration.result }}
+        run: |
+          printf 'Release test results: unit=%s integration=%s\n' "$UNIT_RESULT" "$INTEGRATION_RESULT"
+          [[ "$UNIT_RESULT" == success && "$INTEGRATION_RESULT" == success ]]
 
   docker:
     name: Build and publish both Docker images

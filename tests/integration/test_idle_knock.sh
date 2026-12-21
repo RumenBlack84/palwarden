@@ -65,6 +65,29 @@ udp_send() { python3 -c "import socket,sys; s=socket.socket(socket.AF_INET,socke
 port_holders() { docker exec -u root "$1" python3 -c 'import subprocess,re,sys
 out=subprocess.run(["ss","-lunp"],capture_output=True,text=True).stdout
 print(" ".join(l for l in out.splitlines() if re.search(r":"+sys.argv[1]+r"\s", l)))' "$2" 2>/dev/null || true; }
+# ss -p can hide other users' process IDs on hosted Docker. As the game
+# user, match the supervised process's file descriptors to the kernel's
+# UDP entries and refuse any additional socket bound to the same port.
+game_owns_udp() { docker exec -u steam "$1" python3 -c '
+from pathlib import Path
+import sys
+
+pid, port = sys.argv[1], int(sys.argv[2])
+bound = []
+for table in ("udp", "udp6"):
+    for row in Path(f"/proc/net/{table}").read_text().splitlines()[1:]:
+        fields = row.split()
+        if int(fields[1].rsplit(":", 1)[1], 16) == port:
+            bound.append(f"socket:[{fields[9]}]")
+if len(bound) != 1:
+    sys.exit(1)
+for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+    try:
+        if str(descriptor.readlink()) == bound[0]:
+            sys.exit(0)
+    except FileNotFoundError:
+        continue
+sys.exit(1)' "$2" "$3" 2>/dev/null; }
 webui_creds() { # name -> sets WU WP WT
   WU="$(docker exec "$1" sed -n 's/^WEBUI_USER="\(.*\)"$/\1/p' /etc/palworld/webui.env)"
   WP="$(docker exec "$1" sed -n 's/^WEBUI_PASSWORD="\(.*\)"$/\1/p' /etc/palworld/webui.env)"
@@ -181,9 +204,21 @@ for _ in $(seq 1 60); do
 done
 if [ "$ok" = 1 ]; then pass "2: UDP knock on the host port woke the server"
 else fail "2: UDP knock did not wake the server"; fi
-docker exec "$C" sh -c 'sleep 6'   # readiness + game bind settle
-if knock_holds "$C"; then fail "2: knock kept the port after the wake"
-else pass "2: the woken game owns UDP 8211 again"; fi
+# Positive ownership, not just absence of the knock PID: s6 supervises the
+# fake game directly, so its live PID must appear as the UDP 8211 holder.
+# This is an iteration bound (30 probes, each REST call capped at 2s).
+ok=0; game_pid=""; holders=""
+for _ in $(seq 1 30); do
+  game_pid="$(docker exec -u root "$C" s6-svstat /run/service/palworld-server 2>/dev/null | sed -n 's/.*pid \([0-9]*\).*/\1/p')"
+  holders="$(port_holders "$C" 8211)"
+  if [ -n "$game_pid" ] && game_owns_udp "$C" "$game_pid" 8211 \
+      && api "$C" --fail --max-time 2 -u "admin:$PW_IT" http://127.0.0.1:8212/v1/api/info | grep -q servername; then
+    ok=1; break
+  fi
+  sleep 0.5
+done
+if [ "$ok" = 1 ]; then pass "2: the woken game owns UDP 8211 again and REST info answers"
+else fail "2: wake readiness never observed (game_pid=$game_pid; UDP holders=$holders; service=$(svc_state "$C" palworld-server))"; fi
 assert_contains "$(docker logs "$C" 2>&1)" "wake started" "2: the wake is recorded in the service log"
 
 # =============================================================================
