@@ -57,7 +57,7 @@ those fields are available. Check Discord’s crop preview.
 2. Add these **non-secret** settings to `.env`, replacing the example server ID:
 
    ```dotenv
-   PALWARDEN_VERSION=1.0.0
+   PALWARDEN_VERSION=latest
    PALWARDEN_WAKE_GUILD_ID=123456789012345678
    ```
 
