@@ -304,6 +304,58 @@ What the overlay (`docker/compose.discord.yaml`) changes:
   Discord with bounded backoff and to the socket lazily; it never wakes the
   server as a side effect of connecting or reconnecting.
 
+### Pull-only setup from the quick start
+
+Use Linux `amd64` and Docker Compose v2.26.1 or newer. Both GHCR images
+must exist at the **same published version**. If the bot image is not
+available at your version, use the source-build instructions above. The
+bot package does not use a `latest` tag.
+
+1. In your [embedded quick-start](../README.md#quick-start-host-a-server)
+   directory (with `compose.yaml` and `.env`), download
+   [`compose.discord.yaml`](../docker/compose.discord.yaml) and
+   [`compose.discord.release.yaml`](../docker/compose.discord.release.yaml).
+   For an existing deployment, keep the **same Compose project name** and
+   existing files and overrides. Do not replace an existing stack with
+   the quick start. Enabling wake recreates the main container; schedule
+   a maintenance window. Review the management-network boundary in §10
+   before activation.
+2. Create and invite the Discord application (§4). In `.env`, set
+   `PALWARDEN_VERSION` to the numeric release version without a leading
+   `v`. Set `PALWARDEN_WAKE_GUILD_ID` and any access roles from §6. Do not
+   put either bot secret in `.env`.
+3. In Bash, keep the same project name and file order for every command:
+
+   ```bash
+   project=palwarden  # replace with the existing project name if already installed
+   pw_compose() {
+     docker compose -p "$project" -f compose.yaml -f compose.discord.yaml \
+       -f compose.discord.release.yaml "$@"
+   }
+   pw_compose pull
+   ```
+
+   Stop if either image fails to pull. In the maintenance window, run
+   `pw_compose up --no-start --no-build` to prepare both services and
+   their volumes without starting the new containers. This can stop and
+   replace the previous main container. Use the one-time stdin seeding
+   recipe in §7 with this same project name to provision both secret
+   volumes. Do not reseed existing secrets unless intentionally rotating
+   them.
+4. After provisioning the secrets, and in the maintenance window:
+
+   ```bash
+   pw_compose up -d --no-build
+   pw_compose ps
+   pw_compose exec wake-bot palwarden-discord-bot register
+   ```
+
+   Registration is explicit and contacts Discord; follow §8 for smoke
+   checks, using the same `pw_compose` function. To upgrade, back up the
+   world, change `PALWARDEN_VERSION` to a version available for both
+   images, then repeat `pull` and `up -d --no-build` during maintenance.
+   Do not use `down -v`.
+
 ## 6. Non-secret configuration
 
 Copy what you need into `docker/.env`. Names, defaults and validation below

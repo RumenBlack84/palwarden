@@ -18,6 +18,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check README quick-start examples
         run: python3 tests/check_quickstart_examples.py
+      - name: Check checkout-free Discord Compose
+        run: python3 tests/check_discord_release_compose.py
       # No shellcheck install: tests/lint.sh runs a pinned shellcheck image so
       # CI and local results cannot diverge on version.
       - name: Lint
