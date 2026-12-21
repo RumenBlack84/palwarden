@@ -604,7 +604,7 @@ Two disjoint jobs, and the split is the security boundary.
 | `retire --receipt ID --confirm` | Root-only OFFLINE recovery for an `unknown` intent: lifecycle lock → confirmed idle → confirmed stopped service → privilege drop → atomic immutable+expiry recheck, then frees only the outstanding slot (`unknown`/`operator_reconciled`). Refuses (exit 73/75) on every unmet precondition; never publishes/deletes a job, starts/stops the game, or resets quota/history. |
 
 Config names/defaults and refusal codes: see the module docstring and
-[`discord-bot-setup.md`](discord-bot-setup.md) §6/§12.
+[Discord wake operations](discord-bot-operations.md) §6/§12.
 
 ### `palwarden-discord-bot`
 `/usr/local/bin/palwarden-discord-bot [run|register|deregister]` (in the
