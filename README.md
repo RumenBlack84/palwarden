@@ -187,10 +187,11 @@ the image version changes.
 
 ### Optional: let friends wake the server from Discord
 
-The default install does not start a bot. When both images are available for
-your release, follow the [pull-only Discord `/wake` setup](docs/discord-bot-setup.md#pull-only-setup-from-the-quick-start)
-to add the opt-in sidecar without cloning the repository. This is separate from
-the Discord webhook for reports and notifications.
+The default install does not start a bot. Palwarden `1.0.0` and its matching
+Discord bot image are both public on GHCR. Follow the
+[pull-only Discord `/wake` setup](docs/discord-bot-setup.md#pull-only-setup-from-the-quick-start)
+to add the sidecar without cloning the repository or building an image. This
+is separate from the Discord webhook for reports and notifications.
 
 ---
 

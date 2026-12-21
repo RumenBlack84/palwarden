@@ -230,10 +230,12 @@ panel, REST, file or job routes); the daemon admits the request through the
 same idle/generation/queue checks the panel uses, records an idempotent
 receipt and quota reservation in its own SQLite store, and publishes a fixed
 `server_wake` job that root `palwarden-jobd` executes under the lifecycle
-lock. The bot shares no network, PID or volume with the game beyond the
-read-only socket mount, and holds the Discord token the main container never
-sees. Execution-time v2 fences (boot id + monotonic clock) keep a stale or
-rolled-back wake from ever starting the server. Full operator guide:
+lock. The bot shares only the read-only socket volume with the main
+container, not its bridge or PID namespace, and holds the Discord token the
+main container never sees. Separate bridges do not guarantee that a
+host-published panel is unreachable. Execution-time v2 fences (boot id +
+monotonic clock) keep a stale or rolled-back wake from starting the server.
+Full operator guide:
 [`discord-bot-setup.md`](discord-bot-setup.md).
 
 ## Data / state directories

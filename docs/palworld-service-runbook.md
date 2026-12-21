@@ -626,9 +626,7 @@ only then cut over.
    /opt/palworld/server/Pal Saved` plus an off-host copy
    (`ssh host sudo cat … > local`; `/root` needs sudo on both ends).
    Record the sha256.
-3. Pull the released image and present it under the tag compose
-   expects: `docker pull ghcr.io/<owner>/palwarden:0.2.0 && docker tag
-   … palwarden:latest`.
+3. Pull the published 1.0 image: `docker pull ghcr.io/rumenblack84/palwarden:1.0.0`.
 
 ### 18.3 Deployment directory and .env
 
@@ -642,6 +640,15 @@ on a routable host), `IDLE_TIMEOUT=0` (keep idle off across the
 upgrade — §17), `UPDATE_ON_START=false` when the install is seeded
 locally, and `COMPOSE_PROFILES=embedded` **in the file** (a shell
 `VAR=x sudo docker compose` loses the variable to sudo).
+
+Use a deployment-local `compose.override.yaml` to select the pulled image
+without building from the checkout. Retain this override in later steps:
+
+```yaml
+services:
+  palwarden:
+    image: ghcr.io/rumenblack84/palwarden:1.0.0
+```
 
 ### 18.4 Disarm the old stack and seed the volumes
 
@@ -678,7 +685,7 @@ locally, and `COMPOSE_PROFILES=embedded` **in the file** (a shell
 
 ### 18.5 Bring up and verify
 
-`cd /opt/palwarden/docker && docker compose up -d`, then:
+`cd /opt/palwarden/docker && docker compose up -d --no-build --pull never`, then:
 
 - REST `palworld-api info` reports the migrated `worldguid` and your
   servername (the ini travels with the save; the container's env

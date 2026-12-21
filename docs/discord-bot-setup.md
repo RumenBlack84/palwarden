@@ -14,6 +14,10 @@ recovery runbooks.
 > bare-metal/systemd bot. See [Verification status and limits](#14-verification-status-and-limits)
 > for what has and has not been tested.
 
+**Installing Palwarden 1.0?** Start with the [pull-only setup](#pull-only-setup-from-the-quick-start).
+Both `1.0.0` images are public on GHCR; no repository checkout or `docker login`
+is needed. You still create, invite and register your own Discord application.
+
 ---
 
 ## 1. What this is — and what it is not
@@ -79,9 +83,9 @@ exactly what the network boundary does and does not enforce.
 
 ## 3. Prerequisites
 
-* Docker with Compose v2, building from a checkout of this repository (the
-  bot image's build context is the repo root).
-* The base stack running in **embedded** mode
+* Docker and Compose v2.26.1 or newer on Linux `amd64` for the published
+  images. A repo checkout is needed only if you choose to build from source.
+* A Palwarden stack configured for **embedded** mode
   (`PALWARDEN_MODE=embedded`). External mode **refuses** to start with
   `PALWARDEN_WAKE_ENABLED=true` — the wake daemon serves only its own
   container's local lifecycle.
@@ -238,7 +242,7 @@ Command registration is **not** part of this: it is an explicit operator CLI
 step after the stack is up (§8). Nothing registers or syncs commands at
 startup or reconnect.
 
-## 5. Bring up the overlay
+## 5. Deploy the optional sidecar
 
 Discord wake and the UDP knock listener are mutually exclusive. Enabling
 Discord wake keeps the UDP listener off, even if the saved `KNOCK_ENABLED`
@@ -266,28 +270,14 @@ publishing REST, or calling reachability an isolation pass. Do not silently
 change the panel binding and lock operators out. Neither choice requires a new
 host systemd unit, temporary-root bot bootstrap, or network-policy sidecar.
 
-Including the overlay file **is** the opt-in. From the repository root:
-
-```bash
-cd docker
-cp .env.example .env                       # if you don't have one yet
-$EDITOR .env                               # PALWARDEN_WAKE_GUILD_ID etc. (§6)
-docker compose -f compose.yaml -f compose.discord.yaml up --no-start wake-bot
-# seed the two secret volumes once (§7), then:
-docker compose -f compose.yaml -f compose.discord.yaml up -d --build
-```
-
-(From the repo root instead, use `-f docker/compose.yaml -f
-docker/compose.discord.yaml`; the bot service's build context is the repo
-root either way.)
-
 What the overlay (`docker/compose.discord.yaml`) changes:
 
 * **main (`palwarden`) service:** sets `PALWARDEN_WAKE_ENABLED=true` and the
   socket/state/credential paths, mounts `palwarden-wake-socket` read-write
   and `palwarden-wake-secret` at `/run/secrets` **read-only**. The main
   container receives the **wake secret only — never the Discord token**.
-* **`wake-bot` sidecar:** new service built from `docker/discord-bot/Dockerfile`
+* **`wake-bot` sidecar:** separate image published to GHCR, also buildable from
+  `docker/discord-bot/Dockerfile`
   (hash-pinned `discord.py==2.7.1` and transitive wheels; base image digest
   pinned). Runs as `10001:10001`, `read_only: true`, `cap_drop: [ALL]`,
   `no-new-privileges`, a bounded `/tmp` tmpfs, on the bot-only `wake-egress`
@@ -306,23 +296,28 @@ What the overlay (`docker/compose.discord.yaml`) changes:
 
 ### Pull-only setup from the quick start
 
-Use Linux `amd64` and Docker Compose v2.26.1 or newer. Both GHCR images
-must exist at the **same published version**. If the bot image is not
-available at your version, use the source-build instructions above. The
-bot package does not use a `latest` tag.
+Use Linux `amd64` and Docker Compose v2.26.1 or newer. This installs
+`ghcr.io/rumenblack84/palwarden:1.0.0` and
+`ghcr.io/rumenblack84/palwarden-discord-bot:1.0.0`. Keep both images on the
+**same published version**. The bot package does not have a `latest` tag.
 
 1. In your [embedded quick-start](../README.md#quick-start-host-a-server)
    directory (with `compose.yaml` and `.env`), download
    [`compose.discord.yaml`](../docker/compose.discord.yaml) and
    [`compose.discord.release.yaml`](../docker/compose.discord.release.yaml).
+   Use the files linked here from the current docs: the release overlay was
+   added after the `v1.0.0` source tag, so it is not in that tag's archive.
+   The first overlay enables wake; the last removes the inherited bot build
+   and pins both images to the same version. Use the **quick-start** base for
+   this three-file recipe, not the checkout's source-build `docker/compose.yaml`.
    For an existing deployment, keep the **same Compose project name** and
    existing files and overrides. Do not replace an existing stack with
    the quick start. Enabling wake recreates the main container; schedule
    a maintenance window. Review the management-network boundary in §10
    before activation.
 2. Create and invite the Discord application (§4). In `.env`, set
-   `PALWARDEN_VERSION` to the numeric release version without a leading
-   `v`. Set `PALWARDEN_WAKE_GUILD_ID` and any access roles from §6. Do not
+   `PALWARDEN_VERSION=1.0.0` (no leading `v`). Set `PALWARDEN_WAKE_GUILD_ID`
+   and any access roles from §6. Do not
    put either bot secret in `.env`.
 3. In Bash, keep the same project name and file order for every command:
 
@@ -336,7 +331,7 @@ bot package does not use a `latest` tag.
    ```
 
    Stop if either image fails to pull. In the maintenance window, run
-   `pw_compose up --no-start --no-build` to prepare both services and
+   `pw_compose up --no-start --no-build --pull never` to prepare both services and
    their volumes without starting the new containers. This can stop and
    replace the previous main container. Use the one-time stdin seeding
    recipe in §7 with this same project name to provision both secret
@@ -345,20 +340,41 @@ bot package does not use a `latest` tag.
 4. After provisioning the secrets, and in the maintenance window:
 
    ```bash
-   pw_compose up -d --no-build
-   pw_compose ps
-   pw_compose exec wake-bot palwarden-discord-bot register
+   pw_compose up -d --no-build --pull never
    ```
 
-   Registration is explicit and contacts Discord; follow §8 for smoke
-   checks, using the same `pw_compose` function. To upgrade, back up the
+   Follow §8 to register `/wake` and smoke-test using the same `pw_compose`
+   function. To upgrade, back up the
    world, change `PALWARDEN_VERSION` to a version available for both
-   images, then repeat `pull` and `up -d --no-build` during maintenance.
+   images, then repeat `pull` and `up -d --no-build --pull never` during maintenance.
    Do not use `down -v`.
+
+### Build from a source checkout (development)
+
+For local development, use the repository's source-build stack instead.
+From the repository root, `cd docker`, create `.env` from `.env.example`
+if needed, and set the guild and access options in §6. Use the same
+project name, ordered files and profile for all later commands:
+
+```bash
+project=palwarden  # use the existing project name for an existing stack
+pw_compose() {
+  docker compose -p "$project" --profile embedded -f compose.yaml \
+    -f compose.discord.yaml "$@"
+}
+pw_compose up --no-start --build
+# Provision the two secret volumes once (§7), then:
+pw_compose up -d --no-build
+```
+
+On an existing deployment, the preparation command can stop and replace
+the main container; run it in the maintenance window too. Follow §8 for
+registration and smoke checks. The release overlay is not used for this path.
 
 ## 6. Non-secret configuration
 
-Copy what you need into `docker/.env`. Names, defaults and validation below
+Copy what you need into `.env` alongside your base Compose file (`docker/.env`
+for a source checkout). Names, defaults and validation below
 are exactly what `docker/compose.discord.yaml`, `sbin/palwarden-waked` and
 `lib/palwarden_discord.py` implement — an enabled component with any missing
 or invalid value **refuses to start** (fixed code only, never values).
@@ -462,26 +478,40 @@ side gets an **owner-specific copy** of the same wake secret:
 | `palwarden-bot-secret` (bot) | `palwarden_wake` | `10001:10001` 0600 | same wake secret |
 | `palwarden-bot-secret` (bot) | `discord_bot` | `10001:10001` 0600 | Discord bot token |
 
-One-time seeding, from the `docker/` directory, **values via stdin** so they
-never appear in argv or shell history (this is the recipe in
-[`../docker/discord-bot.env.example`](../docker/discord-bot.env.example);
-replace `<project>` with your Compose project name, default `palwarden`).
-Load the two values into the shell from your password manager — never from a
-file in the repo, and never paste them into chat:
+After the `up --no-start` step in §5, use this one-time seeding recipe in
+Bash with the **same `$project`**. It uses a disposable Python helper (Docker
+may pull `python:3.13-slim`); the helper has no network access. Use a private
+terminal with shell tracing off. Enter values at the hidden prompts, not in
+commands, files in the repo, or chat:
 
 ```bash
-read -rs WAKE_SECRET && read -rs DISCORD_TOKEN
-printf '%s\n%s\n' "$WAKE_SECRET" "$DISCORD_TOKEN" | docker run -i --rm \
-  -v <project>_palwarden-wake-secret:/m1 -v <project>_palwarden-bot-secret:/m2 \
+docker volume inspect "${project}_palwarden-wake-secret" "${project}_palwarden-bot-secret" >/dev/null &&
+read -rsp 'Wake secret (64 lowercase hex characters): ' WAKE_SECRET && printf '\n' &&
+read -rsp 'Discord bot token: ' DISCORD_TOKEN && printf '\n' &&
+printf '%s\n%s\n' "$WAKE_SECRET" "$DISCORD_TOKEN" | docker run -i --rm --network none \
+  -v "${project}_palwarden-wake-secret:/m1" -v "${project}_palwarden-bot-secret:/m2" \
   python:3.13-slim python3 -c 'import os,sys
-wake, token = sys.stdin.read().splitlines()[:2]
+import re
+wake, token = sys.stdin.read().splitlines()
+if not re.fullmatch(r"[0-9a-f]{64}", wake) or not token or any(c.isspace() for c in token):
+    sys.exit("Invalid input; no secrets written")
+os.umask(0o077)
 def put(p, v, u, g):
-    open(p, "w").write(v + "\n"); os.chown(p, u, g); os.chmod(p, 0o600)
+    fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o600)
+        os.fchown(f.fileno(), u, g)
+        f.write(v + "\n")
 put("/m1/palwarden_wake", wake, 1000, 1000)
 put("/m2/palwarden_wake", wake, 10001, 10001)
-put("/m2/discord_bot", token, 10001, 10001)'
+put("/m2/discord_bot", token, 10001, 10001)' && printf 'Secret files provisioned.\n'
 unset WAKE_SECRET DISCORD_TOKEN
 ```
+
+Do not start the stack unless the helper reports `Secret files provisioned.`
+If you override the Compose volume names, use their effective names instead
+of the project-prefixed defaults above. This recipe replaces existing secret
+files; do not run it again except for intentional rotation (§11).
 
 Rules that keep this safe:
 
@@ -497,12 +527,12 @@ Rules that keep this safe:
 
 ## 8. Register the command, then smoke-test
 
-Registration is an explicit operator action, run once after the stack is up
-(label: **not executed by this project** — it contacts Discord live):
+Registration is an explicit operator action, run once after the stack is up.
+It contacts Discord live. Use the `pw_compose` function from your §5 path:
 
 ```bash
-cd docker
-docker compose -f compose.yaml -f compose.discord.yaml exec wake-bot palwarden-discord-bot register
+pw_compose ps
+pw_compose exec wake-bot palwarden-discord-bot register
 ```
 
 `register` performs a **targeted single-command upsert**: it creates/updates
@@ -515,15 +545,17 @@ missing command is a harmless no-op). The CLI is
 default and never registers anything; there are no other flags (`--help`
 shows only `-h`).
 
-Smoke checks (all offline from Discord's side except the reply itself):
+Deployment smoke checks (steps 2–3 use live Discord):
 
-1. `docker compose -f compose.yaml -f compose.discord.yaml ps` — both
-   `palwarden` and `wake-bot` running; `docker compose ... logs wake-bot`
+1. `pw_compose ps` — both
+   `palwarden` and `wake-bot` running; `pw_compose logs wake-bot`
    shows no config-refusal code.
 2. With the game **running**, run `/wake` in the guild → private reply
    "*ℹ️ <label> is already running.*"
-3. After an idle/manual stop, `/wake` → "*✅ <label> is up and ready to
-   play.*" (or one of the honest outcomes in §9).
+3. After an idle or graceful manual **game-service** stop and once cooldown
+   has cleared, `/wake` → "*✅ <label> is up and ready to play.*" (or one of
+   the outcomes in §9). Leave both containers running; `docker compose stop`
+   is not a game-service stop for this test.
 
 ## 9. What players see, and what each state means
 
@@ -633,8 +665,8 @@ Rules that hold across reconnects and shutdowns:
 **Rotate the wake secret** (both sides must change together): generate a new
 64-hex secret, rewrite **both** owner-pinned copies (§7 recipe), then restart
 the bot and the wake daemon together:
-`docker compose -f compose.yaml -f compose.discord.yaml restart wake-bot` and
-`docker compose exec palwarden s6-svc -r /run/service/wake-api`
+`pw_compose restart wake-bot` and
+`pw_compose exec -u root palwarden s6-svc -r /run/service/wake-api`
 (`-r` restarts a service that is **up**: it sends the kill signal (SIGTERM by
 default) and s6-supervise starts the daemon again, so it re-reads the
 credential file). Two limits: `-r` has no effect if the service is down, so
@@ -653,7 +685,7 @@ guild.
 **Disable just the bot** (keeps everything else running, no game restart):
 
 ```bash
-docker compose -f compose.yaml -f compose.discord.yaml stop wake-bot
+pw_compose stop wake-bot
 ```
 
 The daemon keeps serving the socket but has no client; admission state,
@@ -664,12 +696,18 @@ container — a root action, and note the daemon **re-enables on the next
 container start** until the overlay/env is removed):
 
 ```bash
-docker compose exec palwarden s6-svc -d /run/service/wake-api
+pw_compose exec -u root palwarden s6-svc -d /run/service/wake-api
 ```
 
-**Full disable / rollback** is a planned change: remove
-`-f docker/compose.discord.yaml` (and the wake lines from `.env`) and
-recreate on your next maintenance window. ⚠️ **Recreating the main service
+**Full disable / rollback** is a planned change: while the sidecar is still
+running, deregister `/wake` if you are retiring the feature; then stop it and
+remove only its stopped container with `pw_compose rm -f wake-bot` (no `-v`).
+Drop both Discord overlays for the pull-only path, or `compose.discord.yaml`
+for the source-build path, and remove the wake settings from `.env`. Keep
+the same project and other overrides. For a pull install, pin the base
+service to the main image version you intend to keep before dropping the
+release overlay; otherwise the quick start falls back to `latest`. Recreate
+the main container in a maintenance window. ⚠️ **Recreating the main service
 restarts the game** (SIGINT save, then start) — that is real maintenance, not
 a background recipe; schedule it like one. To take the feature off the books
 without a game restart, use the two stop steps above for the duration, then
@@ -705,7 +743,7 @@ or an operator reconciles it.
    From the main container as root:
 
    ```bash
-   docker compose exec palwarden python3 -c 'import sqlite3
+   pw_compose exec -u root palwarden python3 -c 'import sqlite3
    con = sqlite3.connect("file:/var/lib/palworld/wake/receipts.sqlite3?mode=ro", uri=True)
    for r in con.execute("SELECT receipt, phase, outstanding, created_epoch FROM wake_intents ORDER BY created_epoch DESC LIMIT 20"):
        print(r)'
@@ -750,17 +788,34 @@ clock) refuse them regardless of wall-clock edits.
 
 | Symptom | Cause / fix |
 |---|---|
+| bot tries to build, or Compose cannot parse `!reset` | use the quick-start base, then the two Discord overlays in §5 order, with Compose v2.26.1 or newer |
+| GHCR reports `manifest unknown` for the bot | use an exact version available for both images (such as `1.0.0`); the bot has no `latest` tag |
 | entrypoint logs `PALWARDEN_WAKE_ENABLED=true requires PALWARDEN_MODE=embedded` | external mode + wake enabled is refused by design; run embedded or disable |
 | entrypoint refuses: socket dir must be `steam:wake-connect 0750` | fresh `palwarden-wake-socket` volume must inherit the image path's ownership; don't `chown -R` it, recreate the *volume* only if it was never seeded |
 | bot exits with `configuration refused (config_invalid)` | a §6 name is missing/invalid (e.g. `selected_roles` without role IDs) |
 | bot exits with `credential_unusable` / `token_unusable` | secret file missing, wrong owner, group/other bits set, symlinked, or wrong shape (§7) |
 | every `/wake` denied | wrong guild installed, or `selected_roles` and the player lacks an allowed role |
 | `wake-api` idling with "PALWARDEN_WAKE_ENABLED is not enabled; idling without a listener." | overlay not included on this container's start — expected when the feature is off |
-| `/wake` replies "unreachable" | daemon not running or socket volume not shared; check `docker compose ... ps` and main's logs |
+| `/wake` replies "unreachable" | daemon not running or socket volume not shared; check `pw_compose ps` and `pw_compose logs palwarden` |
 
 ## 14. Verification status and limits
 
-### Current verification checkpoint
+### Published 1.0.0 images
+
+The [bot backfill](https://github.com/RumenBlack84/palwarden/actions/runs/50716861531/attempts/2)
+built the `linux/amd64` bot from the existing `v1.0.0` source tag. Neither
+the main image nor the Git tag was changed. Both images are publicly pullable.
+The checkout-free Compose check verifies the merged configuration uses the
+same version for both images and contains no build directives.
+
+**Live operator verification:** The project maintainer confirmed that `/wake`
+was registered with Discord and successfully started a real Palworld server
+in his own deployment. That live test is separate from the GHCR pull and
+Compose checks. A clean pull-to-wake run of the published pair is not
+recorded here.
+Run §8 on your own deployment to verify your guild and server configuration.
+
+### Historical pre-release verification checkpoint
 
 The latest executable candidate, **before these documentation-only onboarding
 clarifications**, completed the canonical `./tests/run.sh --integration`
@@ -776,13 +831,11 @@ socket access, management-route negative probes, receipt replay, quota
 persistence and owned-resource cleanup. Its tested publication/topology is
 not proof of isolation for a different production host or panel binding (§10).
 
-**Still not release or deployment approval:** independent review of the final
-teardown-test absence-classifier delta was interrupted without a verdict;
-that review and the updated documentation need acceptance. Automated live
-Discord login, command registration, a real player `/wake`, and production
-activation have not been verified. Operator-performed portal setup/invitation
-is separate from these automated checks. No token or guild-specific private
-configuration is included in this guide.
+**Limits of this historical checkpoint:** Independent review of the final
+teardown-test absence-classifier delta was interrupted without a verdict.
+That automated run did not cover live Discord or a real-game wake; the
+maintainer's separate live verification is recorded above. No token or
+guild-specific private configuration is included in this guide.
 
 ### Historical verification ledger
 
