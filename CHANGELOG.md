@@ -12,6 +12,8 @@ release pipeline; this file is the curated, in-repo history.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
 ### Added
 
 - Embedded servers can stage a clean reinstall of Steam's public build from
