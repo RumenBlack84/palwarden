@@ -7,7 +7,7 @@
 #      notes are produced separately in the release job),
 #   2. runs the full unit + docker integration suite,
 #   3. builds both Docker images and verifies their versioned GHCR manifests,
-#   4. creates a GitHub release after the tests and image publication pass.
+#   4. retains a digest receipt; stable promotion is a separate manual gate.
 name: Release
 
 on:
@@ -111,6 +111,7 @@ jobs:
 
   docker:
     name: Build and publish both Docker images
+    if: github.repository == 'RumenBlack84/palwarden' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: tests
     permissions:
       contents: read
@@ -128,22 +129,12 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish versioned images, verify, then promote both latest tags
+      - name: Publish and verify numbered images only
         run: bash .github/scripts/publish_images.sh
-
-  release:
-    name: Cut GitHub release
-    needs: [tests, docker]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - name: Create release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "$GITHUB_REF_NAME" \
-            --title "palwarden $GITHUB_REF_NAME" \
-            --generate-notes \
-            --verify-tag
+      - name: Retain attempt-bound publication receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-receipt.json
+          if-no-files-found: error
+          overwrite: false

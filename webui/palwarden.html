@@ -243,13 +243,36 @@
     </details>
     <pre class="pw-log pw-empty" id="ops-log" aria-live="polite">Job progress appears here.</pre>
       </div></details>
+      <details class="pw-card pw-card--full pw-section pw-section--red">
+        <summary class="pw-section__header"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3 12a9 9 0 1 1 3 7M3 5v7h7M12 8v4l3 2"/></svg><h2>Game recovery</h2></summary>
+        <div class="pw-section__content">
+          <p>Embedded servers only. Rollback restores a retained game release and its pinned save together. Newer progress will no longer be active; the current world is backed up first.</p>
+          <button type="button" class="pw-btn" id="recovery-list">Refresh release status</button>
+          <p id="recovery-status" role="status">Refresh to see the selected release and retained rollback pairs.</p>
+          <label for="rollback-candidates">Discovered rollback pairs</label>
+          <select id="rollback-candidates" disabled><option value="">Refresh status to list retained releases</option></select>
+          <label for="rollback-release">Retained release ID</label>
+          <input type="text" id="rollback-release" maxlength="29" placeholder="BUILD-SUFFIX" autocomplete="off" spellcheck="false">
+          <button type="button" class="pw-btn" id="rollback-preview" disabled>Preview rollback</button>
+          <pre class="pw-log" id="rollback-details" hidden></pre>
+          <button type="button" class="pw-btn pw-btn--danger" id="rollback-apply" disabled>Apply paired rollback</button>
+          <p id="rollback-status" role="status">Enter a retained release ID to inspect its paired save.</p>
+          <h3>Reinstall game binaries</h3>
+          <p>Stage a clean copy of Steam's public build without replacing the live save or configuration.</p>
+          <button type="button" class="pw-btn" id="reinstall-preview">Preview reinstall</button>
+          <pre class="pw-log" id="reinstall-details" hidden></pre>
+          <button type="button" class="pw-btn pw-btn--danger" id="reinstall-apply" disabled>Apply reinstall</button>
+          <p id="reinstall-status" role="status">Preview to see the exact public build Steam offers.</p>
+          <pre class="pw-log" id="recovery-log" hidden></pre>
+        </div>
+      </details>
     </div>
   </div>
 </div>
 <script>
 // Reads on this dashboard are plain GETs needing nothing beyond the Basic
-// auth the browser already performed for this page. The one mutating region
-// — the idle/knock panel below — additionally sends the X-Palwarden-Token
+// auth the browser already performed for this page. Mutating requests
+// additionally send the X-Palwarden-Token
 // header (the CSRF defence the Engine.ini editor and Backups page use); the
 // token lives in sessionStorage under the same key those pages use, so a
 // rotated token self-heals on any 403, per-tab, unreadable by cross-origin
@@ -464,7 +487,7 @@ async function pollJobs(attempt) {
 }
 
 // --- idle shutdown / knock wake panel (spec §7.2) ---------------------------
-// The one mutating region on this page. Conventions are the Backups page's:
+// The dashboard's mutation conventions are the Backups page's:
 // Basic auth (the browser holds it) plus X-Palwarden-Token as the CSRF
 // defence, a bounded poll of /api/jobs/<id> after every accepted request,
 // and every server-supplied string reaching the DOM through textContent.
@@ -642,10 +665,10 @@ async function loadOps() {
 
 // Resolves to one of three outcomes, deliberately not to a thrown error:
 // losing sight of a job is not the same event as a job failing.
-async function pollOpsJob(id) {
+async function pollOpsJob(id, log = opsLog, maxAttempts = OPS_POLL_MAX_ATTEMPTS) {
   let last = "";
   let failures = 0;
-  for (let i = 0; i < OPS_POLL_MAX_ATTEMPTS; i++) {
+  for (let i = 0; i < maxAttempts; i++) {
     if (i > 0) await sleep(OPS_POLL_INTERVAL_MS);
     let job = null;
     try {
@@ -660,13 +683,13 @@ async function pollOpsJob(id) {
     } catch (e) {
       const detail = errText(e);
       failures++;
-      opsLog("status check failed (" + failures + "/" + OPS_POLL_MAX_STATUS_FAILURES + "): " + detail);
+      log("status check failed (" + failures + "/" + OPS_POLL_MAX_STATUS_FAILURES + "): " + detail);
       if (failures >= OPS_POLL_MAX_STATUS_FAILURES) return { outcome: "unreachable", detail: detail };
       continue;
     }
     failures = 0;
     const state = String(job.state || "unknown");
-    if (state !== last) { opsLog("state: " + state); last = state; }
+    if (state !== last) { log("state: " + state); last = state; }
     if (OPS_TERMINAL.indexOf(state) !== -1) return { outcome: "done", job: job };
   }
   return { outcome: "expired" };
@@ -796,6 +819,207 @@ document.getElementById("ops-form").addEventListener("change", syncOpsSave);
 document.getElementById("ops-save").addEventListener("click", saveOps);
 document.getElementById("ops-clear-token").addEventListener("click", clearOpsToken);
 document.getElementById("ops-wake").addEventListener("click", wakeOpsServer);
+
+// --- game release recovery ------------------------------------------------
+const ROLLBACK_RELEASE = /^[1-9][0-9]{0,19}-[0-9a-f]{8}$/;
+const ROLLBACK_ARCHIVE = /^palworld-save-[0-9]{8}T[0-9]{6}Z\.tar\.gz$/;
+const STEAM_BUILD = /^[1-9][0-9]{0,19}$/;
+const RECOVERY_JOB = /^[0-9a-f]{32}$/;
+const RECOVERY_APPLY_POLL_ATTEMPTS = 1200; // Show live status for up to 40 minutes.
+const rollbackInput = document.getElementById("rollback-release");
+const rollbackPreviewButton = document.getElementById("rollback-preview");
+const rollbackApplyButton = document.getElementById("rollback-apply");
+const rollbackDetails = document.getElementById("rollback-details");
+const recoveryListButton = document.getElementById("recovery-list");
+const rollbackCandidates = document.getElementById("rollback-candidates");
+const reinstallPreviewButton = document.getElementById("reinstall-preview");
+const reinstallApplyButton = document.getElementById("reinstall-apply");
+const reinstallDetails = document.getElementById("reinstall-details");
+const recoveryLog = document.getElementById("recovery-log");
+let recoveryBusy = false;
+let recoveryBlocked = false;
+let bootMaintenance = false;
+let rollbackPair = null;
+let reinstallPair = null;
+
+function renderRecovery() {
+  const disabled = recoveryBusy || recoveryBlocked;
+  const rollbackDisabled = disabled || bootMaintenance;
+  recoveryListButton.disabled = recoveryBusy;
+  rollbackCandidates.disabled = rollbackDisabled || rollbackCandidates.options.length < 2;
+  rollbackInput.disabled = rollbackDisabled;
+  rollbackPreviewButton.disabled = rollbackDisabled || !ROLLBACK_RELEASE.test(rollbackInput.value);
+  rollbackApplyButton.disabled = rollbackDisabled || !rollbackPair || rollbackPair.target !== rollbackInput.value;
+  rollbackDetails.hidden = !rollbackPair;
+  rollbackDetails.textContent = rollbackPair
+    ? "Active release: " + rollbackPair.active + "\nTarget release: " + rollbackPair.target +
+      "\nPinned backup: " + rollbackPair.archive : "";
+  reinstallPreviewButton.disabled = disabled;
+  reinstallApplyButton.disabled = disabled || !reinstallPair;
+  reinstallDetails.hidden = !reinstallPair;
+  reinstallDetails.textContent = reinstallPair
+    ? "Active release: " + reinstallPair.active + "\nPublic Steam build: " + reinstallPair.target_build : "";
+}
+
+function appendRecoveryLog(message) {
+  recoveryLog.hidden = false;
+  recoveryLog.textContent += message + "\n";
+}
+
+async function executeRecoveryJob(action, params, attempts) {
+  const id = await opsMutate("POST", "/api/jobs", { action, params });
+  if (typeof id !== "string" || !RECOVERY_JOB.test(id)) throw new Error("Invalid job receipt; inspect Jobs.");
+  appendRecoveryLog("Queued job " + id);
+  const result = await pollOpsJob(id, appendRecoveryLog, attempts);
+  if (result.outcome !== "done") {
+    throw new Error("Stopped watching job " + id + ". It may still be running; inspect Jobs before retrying.");
+  }
+  const job = result.job;
+  if (job.id !== id || job.action !== action) throw new Error("Unexpected job result; inspect Jobs.");
+  if (job.output) appendRecoveryLog(String(job.output));
+  if (job.state !== "succeeded") throw new Error("Job " + id + " failed. See the recovery log.");
+  return job;
+}
+
+async function submitRecovery(action, params, status, pending, onSuccess) {
+  if (recoveryBusy || (recoveryBlocked && action !== "recovery_status") ||
+      (bootMaintenance && action.startsWith("rollback_"))) return;
+  const applying = action.endsWith("_apply");
+  recoveryBusy = true;
+  // Lost HTTP responses are not proof of rejection. Never reuse a selector
+  // automatically. Clear both previews when starting a new recovery request.
+  rollbackPair = null;
+  reinstallPair = null;
+  if (applying) {
+    clearRecoveryCandidates();
+    text("recovery-status", "Refresh after this job to see the selected release and newly retained pairs.");
+  }
+  recoveryLog.textContent = "";
+  recoveryLog.hidden = true;
+  renderRecovery();
+  text(status, pending);
+  try {
+    const job = await executeRecoveryJob(action, params, applying ? RECOVERY_APPLY_POLL_ATTEMPTS : undefined);
+    text(status, onSuccess ? onSuccess(job) : String(job.output || "Recovery job finished."));
+  } catch (e) {
+    text(status, errText(e) + (applying ? " Inspect Jobs before submitting again." : ""));
+  } finally {
+    recoveryBusy = false;
+    renderRecovery();
+  }
+}
+
+function clearRecoveryCandidates() {
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = "Choose a retained release";
+  rollbackCandidates.replaceChildren(placeholder);
+}
+
+function loadRecoveryStatus() {
+  if (recoveryBusy) return;
+  clearRecoveryCandidates();
+  return submitRecovery("recovery_status", {}, "recovery-status", "Reading release status…", function (job) {
+    const info = job.recovery_status;
+    const fences = {
+      clear: "No pending release transaction.",
+      journal_pending: "Release transaction pending. Reconcile it before starting the game or changing releases.",
+      journal_unreadable: "Release journal unreadable. Inspect the ops volume before trying recovery.",
+      lifecycle_blocked: "Maintenance is not idle. Inspect lifecycle status before trying recovery.",
+    };
+    const installs = {
+      verified: "Manifest, executables and save mount verified.",
+      repairable: "Game files failed verification; the original save mount is intact.",
+      unknown: "The selected release or original save mount could not be verified.",
+    };
+    if (!info || !Object.hasOwn(fences, info.fence) || !Object.hasOwn(installs, info.install) ||
+        !Array.isArray(info.candidates) || info.candidates.length > 256 ||
+        (info.active !== null && (typeof info.active !== "string" || !ROLLBACK_RELEASE.test(info.active)))) {
+      throw new Error("No usable release status was returned. Retry the status check.");
+    }
+    recoveryBlocked = info.diagnostics_only === true || info.fence !== "clear" || info.install === "unknown";
+    bootMaintenance = info.boot_maintenance === true;
+    for (const candidate of info.candidates) {
+      if (!candidate || !ROLLBACK_RELEASE.test(candidate.release) || !ROLLBACK_ARCHIVE.test(candidate.archive) ||
+          candidate.release === info.active) continue;
+      const option = document.createElement("option");
+      option.value = candidate.release;
+      option.textContent = candidate.release + " — " + candidate.archive;
+      rollbackCandidates.append(option);
+    }
+    const discovery = info.diagnostics_only === true ? "Diagnostic-only maintenance: the game is stopped. Reinstall and rollback are disabled. Preserve the volumes and inspect the boot logs before taking action."
+      : bootMaintenance ? "Boot maintenance: the game is stopped. You can reinstall if verification permits, then restart the container to return to normal service. Rollback is unavailable in this mode."
+      : info.pins !== "checked" ? "Backup pins are unavailable or busy; refresh to check again."
+      : rollbackCandidates.options.length > 1 ? "Choose a pair and preview it to verify the backup contents."
+      : "No retained rollback pairs were found.";
+    return "Selected release: " + (info.active || "unknown") + ". " + installs[info.install] + " " +
+      fences[info.fence] + " " + discovery;
+  });
+}
+
+function loadRollbackPreview() {
+  const release = rollbackInput.value;
+  if (!ROLLBACK_RELEASE.test(release)) return;
+  return submitRecovery("rollback_preview", { release }, "rollback-status",
+    "Checking the retained release and pinned backup…", function (job) {
+      const pair = job.rollback_preview;
+      if (!pair || pair.preview !== job.id || pair.target !== release || pair.active === release ||
+          !ROLLBACK_RELEASE.test(pair.active) || !ROLLBACK_ARCHIVE.test(pair.archive)) {
+        throw new Error("The worker did not return a valid paired preview; no rollback was enabled.");
+      }
+      rollbackPair = pair;
+      return "Review the release and save before applying. The preview expires after five minutes.";
+    });
+}
+
+function applyRollback() {
+  const pair = rollbackPair;
+  if (recoveryBusy || !pair || pair.target !== rollbackInput.value) return;
+  if (!window.confirm("Roll back to " + pair.target + " using " + pair.archive +
+      "? This replaces the live world and its configuration. Newer progress will no longer be active. " +
+      "Palwarden first takes a safety backup.")) return;
+  return submitRecovery("rollback_apply", { preview: pair.preview, confirm: true },
+                        "rollback-status", "Submitting the paired rollback…");
+}
+
+function loadReinstallPreview() {
+  return submitRecovery("reinstall_preview", {}, "reinstall-status", "Looking up Steam's public build…",
+    function (job) {
+      const pair = job.reinstall_preview;
+      if (!pair || pair.preview !== job.id || !ROLLBACK_RELEASE.test(pair.active) ||
+          typeof pair.target_build !== "string" || !STEAM_BUILD.test(pair.target_build)) {
+        throw new Error("The worker did not return a valid public build preview; no reinstall was enabled.");
+      }
+      reinstallPair = pair;
+      return "Review the target build before applying. The preview expires after five minutes.";
+    });
+}
+
+function applyReinstall() {
+  const pair = reinstallPair;
+  if (recoveryBusy || !pair) return;
+  if (!window.confirm("Reinstall Steam build " + pair.target_build + "? Palwarden stages the binaries " +
+      "and keeps the current save and configuration. If the server is running, it will stop for the switch.")) return;
+  return submitRecovery("reinstall_apply", { preview: pair.preview, confirm: true },
+                        "reinstall-status", "Submitting the reinstall…");
+}
+
+function changeRollbackSelection() {
+  rollbackPair = null;
+  renderRecovery();
+  text("rollback-status", "Preview the selected release before applying.");
+}
+
+rollbackInput.addEventListener("input", changeRollbackSelection);
+rollbackCandidates.addEventListener("change", function () {
+  rollbackInput.value = rollbackCandidates.value;
+  changeRollbackSelection();
+});
+recoveryListButton.addEventListener("click", loadRecoveryStatus);
+rollbackPreviewButton.addEventListener("click", loadRollbackPreview);
+rollbackApplyButton.addEventListener("click", applyRollback);
+reinstallPreviewButton.addEventListener("click", loadReinstallPreview);
+reinstallApplyButton.addEventListener("click", applyReinstall);
 
 // --- performance graph -------------------------------------------------------
 // The same PNG palworld-fps posts to Discord, rendered on demand for the window

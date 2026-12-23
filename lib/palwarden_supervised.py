@@ -15,6 +15,10 @@ import sys
 import time
 
 from palwarden_lifecycle import ownership_from_env
+from palwarden_release_start_admission import AdmissionError, configured_authorities, issue_start
+from palwarden_release_start_claim import StartClaimError
+from palwarden_release_start_owner import ControllerLeaseError, process_start_time
+from palwarden_world_writer import WorldWriterError, configured_writer
 
 
 class Refused(Exception):
@@ -201,7 +205,38 @@ def stop(supervisor, notice, message, budget):
     return "Timed REST shutdown confirmed."
 
 
-def start(supervisor, budget):
+def confirm_world_writer(supervisor, writer, pid, started, *, limit=3):
+    """Record proof only after the caller observed authenticated local REST."""
+    if started is None:
+        return False
+    try:
+        supervisor.assert_target(pid, fenced=False, limit=limit)
+        if process_start_time(pid) != started:
+            return False
+        return writer.ready(pid=pid, started=started)
+    except (ControllerLeaseError, Refused, WorldWriterError):
+        # This is not the startup verdict. Inability to establish provenance
+        # leaves the possible-writer record in force, not a guessed build.
+        return False
+
+
+def observe_world_writer(writer):
+    """Best-effort one-shot observation for unattended boot before a backup."""
+    supervisor = Supervisor(Path(os.environ.get("PALWARDEN_S6_SVC_DIR", "/run/service")) / "palworld-server")
+    try:
+        state = supervisor.state()
+        if not (state.up and state.wanted and state.normally and not state.marked):
+            return
+        started = process_start_time(state.pid)
+        api = LocalAPI()
+        health = api.call("info", validate_target=lambda: supervisor.assert_target(state.pid, fenced=False), budget=3)
+        if health == "accepted":
+            confirm_world_writer(supervisor, writer, state.pid, started)
+    except (ControllerLeaseError, Refused, OSError, ValueError, subprocess.SubprocessError):
+        return
+
+
+def start(supervisor, budget, *, root=None):
     if not supervisor.finished():
         raise Refused("game is not confirmed stopped; refusing start")
     deadline = time.monotonic() + budget
@@ -211,12 +246,32 @@ def start(supervisor, budget):
             raise Refused("startup/readiness deadline expired; no retry issued")
         return min(left, 3)
 
+    root = Path(root or os.environ.get("PALWORLD_INSTALL_DIR", "/opt/palworld/server"))
+    claims = None
+    if os.path.lexists(root / "current"):
+        journal, claims = configured_authorities()
+        try:
+            issue_start(root, journal, claims)
+        except AdmissionError as exc:
+            raise Refused(f"managed start refused: {exc}") from exc
     result = supervisor.command("s6-svc", "-wu", "-T", str(budget * 1000), "-U", limit=budget + 1)
     if result.returncode:
         raise Refused("start not confirmed; inspect s6 before retrying")
+    if claims is not None:
+        try:
+            while claims.pending():
+                time.sleep(min(0.05, remaining()))
+        except StartClaimError as exc:
+            raise Refused("managed start admission could not be observed; no retry issued") from exc
     state = supervisor.state(limit=remaining())
     if not state.up or not state.wanted or not state.normally or state.marked:
         raise Refused("start not confirmed by s6")
+    started = None
+    if claims is not None:
+        try:
+            started = process_start_time(state.pid)
+        except ControllerLeaseError:
+            pass
     api = LocalAPI(limit=remaining())
     while (left := deadline - time.monotonic()) > 0:
         result = api.call("info", validate_target=lambda: supervisor.assert_target(
@@ -224,6 +279,8 @@ def start(supervisor, budget):
                           budget=min(left, 15))
         if result in {"accepted", "unconfigured"}:
             supervisor.assert_target(state.pid, fenced=False, limit=remaining())
+            if claims is not None and result == "accepted":
+                confirm_world_writer(supervisor, configured_writer(root), state.pid, started, limit=remaining())
             return ("Game process started; REST API healthy." if result == "accepted"
                     else "Game process started; REST not configured (readiness unverified).")
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
@@ -238,7 +295,7 @@ def seconds(value, minimum):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("stop", "start", "active"))
+    parser.add_argument("action", choices=("stop", "start", "active", "ensure-up", "restart"))
     parser.add_argument("--wait", type=lambda s: seconds(s, 0), default=30)
     parser.add_argument("--timeout", type=lambda s: seconds(s, 1), default=120)
     parser.add_argument("--message")
@@ -260,6 +317,13 @@ def main():
             unit = "second" if notice == 1 else "seconds"
             print(stop(supervisor, notice, args.message if args.message is not None
                        else f"Server maintenance: stopping in {notice} {unit}.", args.timeout))
+        elif args.action == "ensure-up":
+            state = supervisor.state()
+            if not (state.up and state.wanted and state.normally and not state.marked):
+                print(start(supervisor, args.timeout))
+        elif args.action == "restart":
+            print(stop(supervisor, max(1, args.wait), args.message or "Restarting Palworld.", args.timeout))
+            print(start(supervisor, args.timeout))
         else:
             print(start(supervisor, args.timeout))
     except Refused as exc:

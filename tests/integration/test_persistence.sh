@@ -178,7 +178,12 @@ docker volume create --label "pw-itest.owner=${VTOK[palworld-server]}" \
 itest_track_volume "${PROJECT}_palworld-server" "${VTOK[palworld-server]}" \
   || { fail "seeding: game volume does not carry its creation token"; assert_report; exit 1; }
 docker run --rm -v "${PROJECT}_palworld-server":/dst -v "$FAKE":/src:ro \
-  --entrypoint sh "$IMG" -c 'cp -a /src/. /dst/ && chown -R steam:steam /dst' >/dev/null 2>&1 \
+  --entrypoint sh "$IMG" -ec '
+    cp -a /src/. /dst/
+    mkdir -p /dst/steamapps
+    printf "%s\n" "\"AppState\" { \"appid\" \"2394010\" \"StateFlags\" \"4\" \"buildid\" \"100\" }" \
+      > /dst/steamapps/appmanifest_2394010.acf
+    chown -R steam:steam /dst' >/dev/null 2>&1 \
   || { fail "seeding the game volume failed"; assert_report; exit 1; }
 
 wait_ready() {

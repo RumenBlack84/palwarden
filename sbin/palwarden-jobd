@@ -44,6 +44,20 @@ import palwarden_jobs as jobs  # noqa: E402
 import palwarden_lifecycle as lc  # noqa: E402
 import palwarden_ops as ops  # noqa: E402
 import palwarden_wake as wake  # noqa: E402
+from palwarden_backup_pins import BackupPins  # noqa: E402
+import palwarden_boot_maintenance as boot_maintenance  # noqa: E402
+from palwarden_recovery_confirmations import ConfirmationError, Confirmations  # noqa: E402
+from palwarden_recovery_worker import (apply_reinstall_preview, apply_rollback_preview,  # noqa: E402
+                                       publish_reinstall_preview, publish_rollback_preview, query_public_build,
+                                       read_recovery_status)
+from palwarden_release_journal import Journal, JournalError  # noqa: E402
+from palwarden_release_migration import MigrationError  # noqa: E402
+from palwarden_release_pointer import InvalidPointer, release_id  # noqa: E402
+from palwarden_release_rollback import RollbackError, restore_pair  # noqa: E402
+from palwarden_release_staging import StagingError  # noqa: E402
+from palwarden_release_update import ReleaseUpdateError, run_configured_update  # noqa: E402
+from palwarden_steam_install import InstallError, positive_build  # noqa: E402
+from palwarden_supervised import Refused, Supervisor  # noqa: E402
 
 SBIN = Path(os.environ.get("PALWARDEN_SBIN_DIR", "/usr/local/sbin"))
 ENGINE_ENV = Path(os.environ.get("PALWORLD_ENGINE_ENV", "/etc/palworld/engine.env"))
@@ -120,7 +134,9 @@ STEP_TIMEOUT = float(archive.env_int("PALWARDEN_JOBD_STEP_TIMEOUT", 1800))
 # SCHEDULE_ENV and is deliberately absent: it races nothing (the tick
 # re-reads the file each time), and holding a lock across it would let a slow tar
 # block the operator from switching backups off.
-BACKUP_LOCKED_ACTIONS = frozenset({"backup", "backup_import", "backup_restore", "backup_delete"})
+# palworld-backups owns the lock for backup_delete; wrapping it here would
+# make the child wait for the lock held by its own parent.
+BACKUP_LOCKED_ACTIONS = frozenset({"backup", "backup_import"})
 
 
 def _interval_from_env(raw: str | None) -> float:
@@ -1113,6 +1129,8 @@ def _argv_backup_restore(params: dict) -> list[list[str]]:
     argv = [str(SBIN / "palworld-restore"), "--restore", name]
     if wait is not None:  # absent wait: palworld-restore's own default stands
         argv += ["--wait", str(wait)]
+    if params.get("acknowledgment") is not None:
+        argv += ["--acknowledge-downgrade", params["acknowledgment"]]
     return [argv]
 
 
@@ -1171,6 +1189,13 @@ ACTIONS: dict[str, dict] = {
                       "params": ("wait", "message")},
     "update_check": {"argv": _argv_update_check, "disruptive": True, "params": ()},
     "update_apply": {"argv": _argv_update_apply, "disruptive": True, "params": ("wait",)},
+    # These actions own their transaction after validating the exact preview.
+    # The normal lifecycle wrapper would rotate its generation too early.
+    "rollback_preview": {"argv": None, "disruptive": False, "params": ("release",)},
+    "rollback_apply": {"argv": None, "disruptive": True, "params": ("preview",)},
+    "reinstall_preview": {"argv": None, "disruptive": False, "params": ()},
+    "reinstall_apply": {"argv": None, "disruptive": True, "params": ("preview",)},
+    "recovery_status": {"argv": None, "disruptive": False, "params": ()},
     "engine_rollback": {"argv": _argv_engine_rollback, "disruptive": True,
                         "params": ("backup",)},
     "api_save": {"argv": _argv_api_save, "disruptive": True, "params": ()},
@@ -1180,8 +1205,9 @@ ACTIONS: dict[str, dict] = {
     # nothing, so it is not disruptive — the archive it creates is additive.
     "backup_import": {"argv": _argv_backup_import, "disruptive": False,
                       "params": ("staged",)},
+    "backup_restore_preview": {"argv": None, "disruptive": False, "params": ("backup",)},
     "backup_restore": {"argv": _argv_backup_restore, "disruptive": True,
-                       "params": ("backup", "wait")},
+                       "params": ("backup", "wait", "acknowledgment")},
     # Disruptive despite stopping no service. The flag gates *irreversible* actions
     # behind confirm: true, not slow ones, and deleting the archive that would have
     # recovered the world is the least reversible thing in this project — there is no
@@ -1298,10 +1324,28 @@ def validate_params(action: str, params: dict) -> tuple[dict | None, str | None]
         # `Engine.ini.<stamp>` config backup, a restore/delete target is a
         # `palworld-save-<stamp>.tar.gz` world save. Neither must ever accept the
         # other's names, which is why validate_backup was left alone.
-        if action in ("backup_restore", "backup_delete"):
+        if action in ("backup_restore", "backup_restore_preview", "backup_delete"):
             normalised["backup"] = validate_save_archive(params)
+        if action == "backup_restore" and "acknowledgment" in params:
+            acknowledgment = params["acknowledgment"]
+            if not isinstance(acknowledgment, str) or not re.fullmatch(r"[0-9a-f]{64}", acknowledgment):
+                raise ValueError("acknowledgment must be an exact restore preview binding")
+            normalised["acknowledgment"] = acknowledgment
         if action == "backup_import":
             normalised["staged"] = validate_staged(params)
+        if action == "rollback_preview":
+            target = params.get("release")
+            if not isinstance(target, str) or len(target) > 29:
+                raise ValueError("release must be an exact retained release identifier")
+            try:
+                normalised["release"] = release_id(f"releases/{target}")
+            except InvalidPointer:
+                raise ValueError("release must be an exact retained release identifier") from None
+        if action in ("rollback_apply", "reinstall_apply"):
+            preview = params.get("preview")
+            if not isinstance(preview, str) or not jobs.JOB_ID_RE.fullmatch(preview):
+                raise ValueError("preview must identify a recovery preview job")
+            normalised["preview"] = preview
     except ValueError as exc:
         return None, str(exc)
     return normalised, None
@@ -1932,6 +1976,117 @@ def _scrub_config_token(job_id: str) -> None:
         pass
 
 
+def _execute_recovery_job(job_id: str, action: str, params: dict) -> int:
+    kind = action.split("_", 1)[0]
+    if os.environ.get("PALWARDEN_CONTAINER") != "1" or os.environ.get("PALWARDEN_MODE") != "embedded":
+        jobs.append_output(job_id, "Release recovery requires an embedded Palwarden container.\n")
+        return 1
+    root = Path(os.environ.get("PALWORLD_INSTALL_DIR", "/opt/palworld/server")).absolute()
+    ops_dir = Path(os.environ.get("PALWARDEN_OPS_FILE", "/etc/palworld/palwarden.env")).parent
+    journal = Journal(ops_dir)
+    pins = BackupPins(ops_dir, SAVE_BACKUP_DIR.absolute())
+    confirmations = Confirmations(ops_dir)
+
+    def fetch_build():
+        return query_public_build(SBIN)
+
+    def reinstall(expected, before_mutation):
+        return run_configured_update(root, journal, pins, expected, SBIN,
+                                     os.environ.get("PALWORLD_STEAMCMD") or "/usr/games/steamcmd",
+                                     wait=300, message="Palworld is reinstalling the game binaries.",
+                                     startup_timeout=180, reinstall=True, before_mutation=before_mutation)
+
+    try:
+        fd = lc.acquire(timeout=0)
+        previous = os.environ.get(lc.FD_ENV)
+        try:
+            os.environ.update(lc.ownership_env(fd))
+            if action == "recovery_status":
+                info = read_recovery_status(root, journal, pins, discover_pairs=not boot_maintenance.recovery_only())
+                if boot_maintenance.recovery_only():
+                    info.update(boot_maintenance=True, candidates=[])
+                    if boot_maintenance.diagnostics_only():
+                        info['diagnostics_only'] = True
+                jobs.update_job(job_id, recovery_status=info)
+            elif action == "rollback_preview":
+                preview = publish_rollback_preview(root, journal, pins, confirmations,
+                                                   job_id, params["release"])
+                jobs.update_job(job_id, rollback_preview=preview)
+            elif action == "reinstall_preview":
+                preview = publish_reinstall_preview(root, journal, confirmations, job_id, fetch_build)
+                jobs.update_job(job_id, reinstall_preview=preview)
+            elif action == "rollback_apply":
+                supervisor = Supervisor(Path(os.environ.get("PALWARDEN_S6_SVC_DIR", "/run/service"))
+                                        / "palworld-server")
+                message = apply_rollback_preview(root, journal, pins, confirmations, params["preview"],
+                                                 supervisor, lambda a, d: restore_pair(root, SBIN, a, d))
+                jobs.append_output(job_id, message + "\n")
+            elif action == "reinstall_apply":
+                message = apply_reinstall_preview(root, journal, confirmations, params["preview"],
+                                                  fetch_build, reinstall)
+                jobs.append_output(job_id, message + "\n")
+        finally:
+            if previous is None:
+                os.environ.pop(lc.FD_ENV, None)
+            else:
+                os.environ[lc.FD_ENV] = previous
+            lc.release(fd)
+    except ConfirmationError as exc:
+        # ConfirmationError variants are fixed messages, not subprocess output.
+        jobs.append_output(job_id, f"{exc}; request a fresh {kind} preview.\n")
+        return 1
+    except lc.LifecycleError:
+        jobs.append_output(job_id, f"{kind.capitalize()} could not acquire or update lifecycle state.\n")
+        return 1
+    except (RollbackError, ReleaseUpdateError, StagingError, MigrationError, JournalError, InvalidPointer,
+            Refused, InstallError, OSError, subprocess.SubprocessError):
+        jobs.append_output(job_id, f"{kind.capitalize()} did not complete. Check the container logs, release journal "
+                                    "and maintenance status before trying again.\n")
+        return 1
+    return 0
+
+
+def _restore_preview_result(raw, name):
+    fields = {"archive", "source", "world_build", "target_build", "target_release", "status", "acknowledgment"}
+    if len(raw) > 2048:
+        raise ValueError("oversized restore preview")
+    info = json.loads(raw)
+    if not isinstance(info, dict) or set(info) != fields or info["archive"] != name:
+        raise ValueError("invalid restore preview")
+    source, world, target = info["source"], info["world_build"], info["target_build"]
+    source_build_valid = world is None if source == "unknown" else positive_build(world)
+    if (source not in ("unknown", "installed-only", "last-known-world")
+            or not source_build_valid
+            or (target is not None and not positive_build(target))):
+        raise ValueError("invalid restore build evidence")
+    release = info["target_release"]
+    if release is not None and (not isinstance(release, str) or target is None
+                                or release_id(f"releases/{release}").split("-", 1)[0] != target):
+        raise ValueError("invalid preview target release")
+    expected = "unknown"
+    if source == "last-known-world" and target is not None:
+        expected = "same-build" if world == target else ("downgrade" if int(world) > int(target) else "newer-target")
+    ack = info["acknowledgment"]
+    ack_valid = (isinstance(ack, str) and re.fullmatch(r"[0-9a-f]{64}", ack)
+                 if expected == "downgrade" else ack is None)
+    if info["status"] != expected or not ack_valid:
+        raise ValueError("inconsistent restore comparison")
+    return info
+
+
+def _execute_restore_preview(job_id, name):
+    try:
+        result = subprocess.run([str(SBIN / "palworld-restore"), "--preview-restore", name],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                timeout=STEP_TIMEOUT, check=True)
+        info = _restore_preview_result(result.stdout, name)
+    except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
+        jobs.append_output(job_id, "Restore preview could not verify the backup and target. No restore was performed.\n")
+        return 1
+    jobs.update_job(job_id, restore_preview=info)
+    return 0
+
+
 def _execute_job(job_id: str, action: str, params: dict,
                  env: dict | None = None, pass_fds: tuple = ()) -> int:
     """Run a validated job's side effects; return the step exit code.
@@ -1946,6 +2101,11 @@ def _execute_job(job_id: str, action: str, params: dict,
     controllers it spawns must BORROW the descriptor rather than try to
     acquire the lock jobd already holds.
     """
+    if action in ("recovery_status", "rollback_preview", "rollback_apply", "reinstall_preview", "reinstall_apply"):
+        return _execute_recovery_job(job_id, action, params)
+    if action == "backup_restore_preview":
+        # The CLI owns lifecycle then backup locks; never wrap it in either.
+        return _execute_restore_preview(job_id, params["backup"])
     # engine_save (and the save half of the composite action) writes a file
     # rather than running a command; do that first so a bad write fails the
     # whole job before any command runs.
@@ -2005,9 +2165,15 @@ def _execute_job(job_id: str, action: str, params: dict,
     if action == "server_wake":
         return _execute_wake(job_id, params, env=env, pass_fds=pass_fds)
 
-    # The backup family runs under the shared save-backup lock, so a panel action
-    # and the scheduled `--if-due --prune` tick can never overlap; everything else
-    # is unaffected (nullcontext, not a second code path).
+    if action == "update_apply":
+        # This single command owns its lifecycle even if the worker exits.
+        env = dict(os.environ if env is None else env)
+        for key in (lc.FD_ENV, lc.TXN_ENV, lc.LOCK_ONLY_ENV):
+            env.pop(key, None)
+        env["PALWARDEN_LIFECYCLE_TIMEOUT"] = "0"
+
+    # Backup-only commands borrow no lifecycle lock. Restore and deletion
+    # manage collection locking in their own controllers.
     if action in BACKUP_LOCKED_ACTIONS:
         guard: contextlib.AbstractContextManager = backup_lock(job_id)
     else:
@@ -2019,6 +2185,10 @@ def _execute_job(job_id: str, action: str, params: dict,
     except TimeoutError as exc:
         jobs.append_output(job_id, f"gave up waiting for the backup lock: {exc}\n")
         return 1
+
+
+def _jobd_lifecycle_operation(action):
+    return None if action == "update_apply" else DISRUPTIVE_OPERATIONS.get(action)
 
 
 def run_job(job: dict) -> int:
@@ -2039,15 +2209,23 @@ def run_job(job: dict) -> int:
     F2 (review follow-ups): jobd may only publish that state when it OWNS
     the lifecycle lock. It takes the lock nonblocking before the first step;
     if the lock is busy a direct controller owns the state file and this job
-    writes nothing and runs no steps. `backup_restore` is excluded from the
-    wrap: palworld-restore
-    acquires the lifecycle lock itself AFTER releasing the backup lock, and
-    jobd holding the lifecycle lock across `backup_lock()` would invert the
-    spec §4.1 lock order. When jobd does own the lock it hands the
+    writes nothing and runs no steps. `backup_restore` owns its transaction
+    inside palworld-restore, acquiring lifecycle before the collection lock.
+    When jobd does own the lock it hands the
     descriptor to every step (env + pass_fds) so nested controllers borrow.
     """
     job_id = job["id"]
     action = job.get("action")
+    if boot_maintenance.recovery_only():
+        try:
+            boot_maintenance.require_maintenance()
+            if not boot_maintenance.allowed_action(action):
+                raise boot_maintenance.MaintenanceError("action not enabled in boot maintenance")
+        except boot_maintenance.MaintenanceError:
+            jobs.append_output(job_id, "refused: action is unavailable in this boot maintenance mode or its marker is untrusted\n")
+            _scrub_config_token(job_id)
+            jobs.update_job(job_id, state="failed", exit_code=1, finished_at=int(time.time()))
+            return 1
     params, error = validate_params(action, job.get("params") or {})
     if error is not None:
         if action == "server_wake":
@@ -2087,7 +2265,7 @@ def run_job(job: dict) -> int:
         jobs.update_job(job_id, state="failed", exit_code=1, finished_at=int(time.time()))
         return 1
 
-    op_class = DISRUPTIVE_OPERATIONS.get(action)
+    op_class = _jobd_lifecycle_operation(action)
     # F2: ownership-aware transaction marking (see the docstring above).
     txn_fd = None
     txn_env = None
@@ -2199,8 +2377,8 @@ def reap_orphans() -> int:
             jobs.append_output(job["id"], "worker restarted; this job did not finish\n")
             _scrub_config_token(job["id"])   # before the terminal update
             jobs.update_job(job["id"], state="failed", exit_code=1, finished_at=int(time.time()))
-            op_class = DISRUPTIVE_OPERATIONS.get(job.get("action"))
-            if op_class is not None:
+            op_class = _jobd_lifecycle_operation(job.get("action"))
+            if op_class is not None and not boot_maintenance.diagnostics_only():
                 _mark_state(job["id"], "unsafe", op_class)
             reaped += 1
     return reaped
@@ -2258,7 +2436,7 @@ def poll_once() -> None:
         # interrupted transaction (unsafe), and a config-save job must never
         # keep its token past its own failure.
         try:
-            op_class = DISRUPTIVE_OPERATIONS.get(job.get("action"))
+            op_class = _jobd_lifecycle_operation(job.get("action"))
             if op_class is not None:
                 _mark_state(job["id"], "unsafe", op_class)
             _scrub_config_token(job["id"])

@@ -55,8 +55,11 @@ from __future__ import annotations
 import argparse
 import errno
 import grp
+import hashlib
+import json
 import os
 import pwd
+import re
 import secrets
 import shutil
 import stat
@@ -64,6 +67,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 
 # Mirror how palwarden-jobd locates palwarden_jobs: prepend the installed lib
@@ -72,8 +76,13 @@ from pathlib import Path
 sys.path.insert(0, "/usr/local/lib")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import palwarden_archive as archive  # noqa: E402
+from palwarden_backup_lock import BackupLockError, backup_collection_lock  # noqa: E402
+from palwarden_backup_provenance import installed_target  # noqa: E402
 import palwarden_lifecycle as lifecycle  # noqa: E402
+from palwarden_recovery_confirmations import ConfirmationError, Confirmations  # noqa: E402
+import palwarden_supervised as supervised  # noqa: E402
 from palwarden_restore_rest import prepare, RestoreSettingsError  # noqa: E402
+from palwarden_world_writer import WorldWriterError, configured_writer  # noqa: E402
 
 # Written by palwarden-webui as the unprivileged service account.
 UPLOAD_DIR = Path(os.environ.get("PALWARDEN_UPLOAD_DIR", "/var/lib/palworld/uploads"))
@@ -1776,8 +1785,88 @@ def _print_recovery(replaced: Path | None, safety: str | None) -> None:
               f"was no world in {SAVED_DIR} to preserve)", file=sys.stderr)
 
 
+def _require_paired_stop() -> None:
+    if (os.environ.get("PALWARDEN_CONTAINER") != "1"
+            or os.environ.get("PALWARDEN_MODE") != "embedded"):
+        raise archive.ArchiveError("paired restore requires an embedded container")
+    try:
+        if supervised.Supervisor(lifecycle._s6_service_dir()).finished():
+            return
+    except supervised.Refused as exc:
+        raise archive.ArchiveError(f"paired restore cannot confirm supervision: {exc}") from exc
+    raise archive.ArchiveError("paired restore requires the game to be confirmed stopped and held down")
+
+
+def _scratch_digest(scratch: Path, dfd: int, ident: tuple[int, int]) -> str:
+    with os.fdopen(archive.open_archive_fd(_at(dfd, scratch.name)), "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if (st.st_dev, st.st_ino) != ident:
+            raise archive.ArchiveError("archive identity changed in the private scratch copy")
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _check_paired_digest(scratch: Path, dfd: int, ident: tuple[int, int],
+                         expected: str) -> None:
+    if _scratch_digest(scratch, dfd, ident) != expected:
+        raise archive.ArchiveError("paired backup digest mismatch in the private scratch copy")
+
+
+def _restore_build_preview(name, info, scratch, dfd, ident):
+    """Describe the compatibility evidence; bind a downgrade to this selection."""
+    provenance = info.get("provenance") or {"source": "unknown", "build": None}
+    root = Path(os.environ.get("PALWORLD_INSTALL_DIR") or "/opt/palworld/server")
+    target = installed_target(root)
+    source, world = provenance["source"], provenance["build"]
+    build, release = target[:2] if target is not None else (None, None)
+    status, binding = "unknown", None
+    if source == "last-known-world" and build is not None:
+        if int(world) > int(build):
+            status = "downgrade"
+            payload = ["palwarden-restore-v2", name, _scratch_digest(scratch, dfd, ident), target]
+            binding = hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("ascii")).hexdigest()
+        else:
+            status = "same-build" if world == build else "newer-target"
+    return {"archive": name, "source": source, "world_build": world,
+            "target_build": build, "target_release": release, "status": status,
+            "acknowledgment": None}, binding
+
+
+def _restore_confirmation(build, binding, *, preview, acknowledgment):
+    """Called under both restore locks, before any backup or service action."""
+    try:
+        state = lifecycle.read_state()
+        if preview and state["status"] == "unknown" and state["generation"] is None:
+            state = lifecycle.ensure_state()
+        generation = state["generation"]
+        store = Confirmations(Path(lifecycle._state_dir()), owner_uid=os.geteuid())
+        if preview:
+            receipt = secrets.token_hex(32)
+            store.issue(receipt, "restore", generation, build, binding)
+            return receipt
+        store.consume(acknowledgment, "restore", generation, expected=(build, binding))
+    except (ConfirmationError, lifecycle.LifecycleError, UnicodeError) as exc:
+        raise archive.ArchiveError(
+            "the archive or target no longer matches; request a fresh restore preview "
+            "(confirmation stale, expired, already used, or unavailable)") from exc
+
+
+def _invalidate_world_writer() -> None:
+    if os.environ.get("PALWARDEN_CONTAINER") != "1" or PALWARDEN_MODE != "embedded":
+        return
+    root = Path(os.environ.get("PALWORLD_INSTALL_DIR") or "/opt/palworld/server")
+    writer = configured_writer(root, SAVED_DIR)
+    if not os.path.lexists(root / "current") and not writer.has_record():
+        return
+    try:
+        writer.invalidate()
+    except WorldWriterError as exc:
+        raise archive.ArchiveError("restore refused before world swap: could not durably invalidate world build provenance") from exc
+
+
 def restore_archive(name: str, wait: int | None = None,
-                    startup_timeout: int | None = None) -> int:
+                    startup_timeout: int | None = None, *,
+                    paired_digest: str | None = None, preview: bool = False,
+                    acknowledgment: str | None = None) -> int:
     """Turn the named backup back into a running world. Raises ArchiveError.
 
     Returns 0 when the world was restored (whether or not readiness could be
@@ -1798,14 +1887,23 @@ def restore_archive(name: str, wait: int | None = None,
     all reach the scratch file through one verified directory rather than through
     four independent resolutions of its path.
 
-    The lifecycle lock (Task 3, spec §4.1) is taken after the safety backup —
-    palworld-backup's own lock is already released by then, and the lifecycle
-    lock is never taken while any other lock is held (see the module docstring
-    in palwarden_lifecycle) — and held through the stop, the swap and the
-    start, so no other lifecycle controller can interleave with a half-applied
-    world. A busy lock aborts the restore before the server is touched.
+    The lifecycle lock is taken before the collection lock, stays held
+    through startup, and prevents another controller from interleaving with a
+    half-applied world. The collection lock serializes the safety backup and
+    swap against other collection mutations; it is released before startup.
+
+    Paired rollback is different: the controller already holds lifecycle then
+    backup collection ownership, has durably fenced launch, and has stopped the
+    game. Only the controller can select the matching release and start it.
     """
     _require_answerable_service_state()
+    paired = paired_digest is not None
+    if paired:
+        if not re.fullmatch(r"[0-9a-f]{64}", paired_digest):
+            raise archive.ArchiveError("invalid paired backup digest")
+        if lifecycle.ownership_from_env()[0] != "borrowed":
+            raise archive.ArchiveError("paired restore requires a borrowed lifecycle lock")
+        _require_paired_stop()
     src = _backup_path(name)
     if startup_timeout is None:
         startup_timeout = STARTUP_TIMEOUT
@@ -1815,17 +1913,21 @@ def restore_archive(name: str, wait: int | None = None,
     _txn_completed = False  # set only on the fully-successful path (F1)
     _txn_begun = False  # acquisition alone does not authorize completion
 
-    _report_stale_replaced()
+    if not preview:
+        _report_stale_replaced()
     dfd = _open_scratch_dir()
+    collection = ExitStack()
     scratch: Path | None = None
     try:
         scratch = _scratch_copy(src, dfd)
         try:
             info, ident = _validate_scratch(scratch, dfd)
-            print(f"validated: {name} ({info['members']} members, {info['bytes']} "
-                  f"bytes uncompressed), from the root-owned scratch copy {scratch}")
+            if not preview:
+                print(f"validated: {name} ({info['members']} members, {info['bytes']} "
+                      f"bytes uncompressed), from the root-owned scratch copy {scratch}")
 
-            safety = _safety_backup()
+            if paired:
+                _check_paired_digest(scratch, dfd, ident, paired_digest)
 
             global _lifecycle_fd, _lifecycle_owned
             kind, inherited_fd = lifecycle.ownership_from_env()
@@ -1851,6 +1953,41 @@ def restore_archive(name: str, wait: int | None = None,
                         f"cannot take the lifecycle lock: {exc} — another "
                         f"lifecycle transaction is in progress; nothing was "
                         f"stopped and the world was left untouched") from exc
+            if not paired:
+                collection.enter_context(backup_collection_lock())
+                comparison, binding = _restore_build_preview(name, info, scratch, dfd, ident)
+                if preview:
+                    if binding is not None:
+                        comparison["acknowledgment"] = _restore_confirmation(
+                            comparison["target_build"], binding, preview=True, acknowledgment=None)
+                    print(json.dumps(comparison, sort_keys=True))
+                    return 0
+                if acknowledgment is not None and binding is None:
+                    raise archive.ArchiveError("the archive or target no longer matches; request a fresh restore preview")
+                if binding is not None and acknowledgment is None:
+                    raise archive.ArchiveError(
+                        f"World build {comparison['world_build']} is newer than installed build "
+                        f"{comparison['target_build']}; ordinary restore refused before any world changes. "
+                        "Run --preview-restore, review both builds, and explicitly acknowledge the downgrade.")
+                if binding is not None:
+                    _restore_confirmation(comparison["target_build"], binding,
+                                          preview=False, acknowledgment=acknowledgment)
+            safety = _safety_backup()
+            if paired:
+                if not safety or safety == name:
+                    raise archive.ArchiveError("cannot confirm a fresh pre-rollback safety archive")
+                safety_path = _backup_path(safety)
+                with os.fdopen(archive.open_archive_fd(safety_path), "rb") as stream:
+                    archive.validate_archive_fileobj(stream, safety_path, max_members=archive.MAX_MEMBERS,
+                                                     max_bytes=archive.MAX_UNCOMPRESSED_BYTES)
+                    os.fsync(stream.fileno())
+                backup_fd = os.open(safety_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(backup_fd)
+                finally:
+                    os.close(backup_fd)
+
+            if _lifecycle_owned:
                 try:
                     lifecycle.begin_transaction("restore")
                 except lifecycle.LifecycleError as exc:
@@ -1859,7 +1996,8 @@ def restore_archive(name: str, wait: int | None = None,
                         f"was stopped and the world was left untouched") from exc
                 _txn_begun = True
 
-            _graceful_stop(wait)
+            if not paired:
+                _graceful_stop(wait)
 
             # The entropy is not cosmetic and it is not about collisions. The
             # staging and replaced names live in `SAVED_DIR.parent` (`.../Pal`),
@@ -1892,6 +2030,8 @@ def restore_archive(name: str, wait: int | None = None,
                     # Immediately before the extraction, not anywhere earlier: the
                     # point is that no unchecked bytes reach the staging tree.
                     _check_scratch_identity(scratch, dfd, ident)
+                    if paired:
+                        _check_paired_digest(scratch, dfd, ident, paired_digest)
                     # Extract beside the target, never over it: a partial extraction
                     # must not be able to leave a half-replaced world. Everything up
                     # to here is reversible by doing nothing.
@@ -1912,6 +2052,12 @@ def restore_archive(name: str, wait: int | None = None,
                     # leave the live world a link. Deliberately before the live tree
                     # is moved aside, so the refusal costs nothing.
                     _check_staging_identity(new_tree, tfd)
+                    if paired:
+                        _require_paired_stop()
+                    # Preserve the old writer through the safety backup, but
+                    # never let it describe the incoming or a partially moved
+                    # world. Imported provenance is informational only.
+                    _invalidate_world_writer()
                 except BaseException:
                     # The live tree has not been touched yet, so the only debris is
                     # ours — and `_discard_staging` removes *ours*, found through
@@ -1958,6 +2104,12 @@ def restore_archive(name: str, wait: int | None = None,
             print(f"restored: {SAVED_DIR}")
 
             _chown_tree(SAVED_DIR)
+            collection.close()
+
+            if paired:
+                print(f"paired world restored; controller owns startup. "
+                      f"Prior world: {replaced}; safety archive: {safety}")
+                return 0
 
             rc, _ = _run([SYSTEMCTL, "start", SERVICE_UNIT], echo=True)
             if rc != 0:
@@ -1972,7 +2124,8 @@ def restore_archive(name: str, wait: int | None = None,
                     f"so the startup is not confirmed")
             _txn_completed = True
         except BaseException:
-            _print_recovery(replaced, safety)
+            if not preview:
+                _print_recovery(replaced, safety)
             raise
     finally:
         # On both success and failure: nothing may be left in the scratch
@@ -1982,8 +2135,11 @@ def restore_archive(name: str, wait: int | None = None,
         # `_copy_fd_to_temp` — nothing of ours to guess at either.
         try:
             try:
-                if scratch is not None:
-                    _unlink_quietly_at(dfd, scratch.name, scratch)
+                try:
+                    collection.close()
+                finally:
+                    if scratch is not None:
+                        _unlink_quietly_at(dfd, scratch.name, scratch)
             finally:
                 os.close(dfd)
         finally:
@@ -2045,6 +2201,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--import", dest="import_name", metavar="ARCHIVE",
                       help="promote an uploaded archive from the staging "
                            "directory into the backups directory")
+    mode.add_argument("--preview-restore", metavar="ARCHIVE",
+                      help="validate the archive and report source and target builds without restoring")
     mode.add_argument("--restore", dest="restore_name", metavar="ARCHIVE",
                       help="replace the live world with the contents of an "
                            "archive from the backups directory")
@@ -2059,21 +2217,35 @@ def main(argv: list[str] | None = None) -> int:
                     default=None,
                     help=f"how long to wait for REST API readiness after starting "
                          f"the server (--restore only; default {STARTUP_TIMEOUT})")
+    ap.add_argument("--paired-digest", default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--acknowledge-downgrade", metavar="PREVIEW_BINDING",
+                    help="accept a newer-world/older-game restore using its exact preview binding")
     args = ap.parse_args(argv)
 
-    if args.import_name is not None and (args.wait is not None
-                                         or args.startup_timeout is not None):
+    if args.paired_digest is not None and (args.restore_name is None or args.wait is not None
+                                           or args.startup_timeout is not None):
+        ap.error("paired restore cannot import or control stop/start timing")
+    if args.restore_name is None and (args.wait is not None or args.startup_timeout is not None):
         ap.error("--wait and --startup-timeout apply to --restore only")
+    if args.acknowledge_downgrade is not None and (
+        args.restore_name is None or args.paired_digest is not None
+        or not re.fullmatch(r"[0-9a-f]{64}", args.acknowledge_downgrade)
+    ):
+        ap.error("--acknowledge-downgrade requires ordinary --restore and a valid preview binding")
     if args.wait is not None and args.wait < 0:
         ap.error("--wait must not be negative")
 
     try:
         if args.import_name is not None:
             print(import_staged(args.import_name))
+        elif args.preview_restore is not None:
+            return restore_archive(args.preview_restore, preview=True)
         else:
             return restore_archive(args.restore_name, wait=args.wait,
-                                   startup_timeout=args.startup_timeout)
-    except archive.ArchiveError as exc:
+                                   startup_timeout=args.startup_timeout,
+                                   paired_digest=args.paired_digest,
+                                   acknowledgment=args.acknowledge_downgrade)
+    except (archive.ArchiveError, BackupLockError) as exc:
         print(f"palworld-restore: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:

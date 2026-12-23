@@ -65,7 +65,11 @@ printf 'ARGS:%s\n' "$*" >> "$STUB_LOG_DIR/backup.log"
 rc="${STUB_BACKUP_RC:-0}"
 if [ "$rc" != "0" ]; then echo "stub backup: failing on purpose" >&2; exit "$rc"; fi
 dest="$STUB_BK/palworld-save-20260101T000000Z.tar.gz"
-printf 'stub safety archive\n' > "$dest"
+if [ -n "${STUB_SAFETY_SAVED:-}" ]; then
+  tar -C "$STUB_SAFETY_SAVED" -czf "$dest" SaveGames Config || exit 1
+else
+  printf 'stub safety archive\n' > "$dest"
+fi
 echo "$dest"
 EOF
 cat > "$STUBS/palworld-graceful-stop" <<'EOF'
@@ -156,7 +160,16 @@ mod = importlib.util.module_from_spec(spec)
 sys.modules[loader.name] = mod
 loader.exec_module(mod)
 
-if mode == "record":
+if mode == "paired":
+    import subprocess
+    fd = mod.lifecycle.acquire()
+    try:
+        env = {**os.environ, **mod.lifecycle.ownership_env(fd)}
+        raise SystemExit(subprocess.run([sys.executable, restore_path, *argv],
+                                        env=env, pass_fds=(fd,)).returncode)
+    finally:
+        mod.lifecycle.release(fd)
+elif mode == "record":
     # Which path the *authoritative* validation and the extraction actually run
     # against. Both must be the scratch copy.
     #
@@ -437,6 +450,7 @@ env_args() {
     "PALWORLD_GROUP=${OWNER_GROUP}" \
     "PALWARDEN_RESTORE_POLL_SECONDS=1" \
     "PALWARDEN_LIFECYCLE_LOCK=$WORK/lifecycle.lock" \
+    "PALWARDEN_BACKUP_LOCK=$WORK/backup.lock" \
     "STUB_LOG_DIR=$LOGD" \
     "STUB_BK=$BK"
 }
@@ -477,6 +491,111 @@ replaced_trees() { count_glob "$SAVED".replaced-*; }
 staging_trees() { count_glob "$SAVED".restore-*; }
 scratch_entries() { find "$SC" -mindepth 1 2>/dev/null | wc -l | tr -d ' '; }
 
+# The backup's last-known writer is newer than the installed game. A generic
+# restore request must not stop the older game or replace its world.
+reset_all; populate_world
+mkdir -p "$WORK/install/steamapps"
+printf '%s\n' '"AppState" { "appid" "2394010" "StateFlags" "4" "buildid" "99" }' \
+  > "$WORK/install/steamapps/appmanifest_2394010.acf"
+printf '%s\n' '{"version":1,"source":"last-known-world","build":"100"}' \
+  > "$WORK/src/palwarden-backup.json"
+tar -C "$WORK/src" -czf "$BK/$NAME" palwarden-backup.json SaveGames Config || exit 1
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" 2>&1)"
+assert_ne "$?" "0" "restore refuses a newer world on older binaries without informed confirmation"
+assert_contains "$out" "World build 100 is newer than installed build 99" "restore identifies the mismatched builds"
+assert_eq "$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")" "" "mismatched restore never backs up, stops or starts the server"
+assert_eq "$(cat "$SAVED/SaveGames/old.sav" 2>/dev/null)" "PREVIOUS" "mismatched restore preserves the original world"
+assert_eq "$(scratch_entries)" "0" "mismatched restore discards its private scratch copy"
+
+PYTHONPATH="$LIB" python3 -c 'import palwarden_lifecycle as l; l.ensure_state(); l.write_state("unsafe", force=True)' || exit 1
+preview="$(PALWORLD_INSTALL_DIR="$WORK/install" run --preview-restore "$NAME")"
+assert_eq "$?" "0" "read-only downgrade preview succeeds"
+approval="$(python3 -c 'import json,sys; p=json.load(sys.stdin); assert p["status"]=="downgrade" and p["world_build"]=="100" and p["target_build"]=="99"; print(p["acknowledgment"])' <<< "$preview")"
+assert_eq "$?" "0" "preview reports the source and target and supplies a binding"
+assert_ne "$approval" "" "downgrade preview returns a nonempty binding"
+assert_eq "$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")" "" "preview never changes the lifecycle"
+printf '%s\n' '"AppState" { "appid" "2394010" "StateFlags" "4" "buildid" "98" }' \
+  > "$WORK/install/steamapps/appmanifest_2394010.acf"
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$approval" 2>&1)"
+assert_ne "$?" "0" "downgrade acknowledgment does not survive a target change"
+assert_contains "$out" "fresh restore preview" "target change invalidates the preview explicitly"
+printf '%s\n' '"AppState" { "appid" "2394010" "StateFlags" "4" "buildid" "99" }' \
+  > "$WORK/install/steamapps/appmanifest_2394010.acf"
+cp "$BK/$NAME" "$WORK/downgrade-original.tar.gz"
+printf 'changed config\n' > "$WORK/src/Config/PalWorldSettings.ini"
+tar -C "$WORK/src" -czf "$BK/$NAME" palwarden-backup.json SaveGames Config || exit 1
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$approval" 2>&1)"
+assert_ne "$?" "0" "downgrade acknowledgment does not survive an archive change"
+assert_contains "$out" "fresh restore preview" "changed same-name archive invalidates the preview explicitly"
+assert_eq "$(cat "$SAVED/SaveGames/old.sav" 2>/dev/null)" "PREVIOUS" "stale previews leave the live world intact"
+assert_eq "$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")" "" "stale previews never back up, stop or start"
+cp "$WORK/downgrade-original.tar.gz" "$BK/$NAME"
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$approval" 2>&1)"
+assert_eq "$?" "0" "exact acknowledged downgrade succeeds: $out"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt" 2>/dev/null)" "GOOD" "acknowledged downgrade installs the validated world"
+
+# A sticky unsafe marker may retain its generation across an attempted restore.
+# Single use must not depend on that generation rotating.
+before_replay="$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")"
+printf 'NEW PROGRESS\n' > "$SAVED/SaveGames/marker.txt"
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$approval" 2>&1)"
+assert_ne "$?" "0" "a downgrade authorization cannot be reused under an unsafe marker"
+assert_eq "$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")" "$before_replay" "replay invokes no additional backup, stop or start"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt")" "NEW PROGRESS" "replay preserves progress made after the first restore"
+
+fresh_approval() {
+  local receipt
+  receipt="$(PALWORLD_INSTALL_DIR="$WORK/install" run --preview-restore "$NAME")" || return
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["acknowledgment"])' <<< "$receipt"
+}
+
+expired="$(fresh_approval)" || exit 1
+python3 -c 'import os,sqlite3,sys; from pathlib import Path; p=Path(os.environ["PALWARDEN_LIFECYCLE_STATE_DIR"])/"recovery-previews/previews.sqlite3";
+with sqlite3.connect(p) as db:
+    assert db.execute("UPDATE preview SET expires=0 WHERE id=?", (sys.argv[1],)).rowcount == 1' "$expired" || exit 1
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$expired" 2>&1)"
+assert_ne "$?" "0" "restore rejects an expired confirmation"
+assert_contains "$out" "fresh restore preview" "expired confirmation reports how to proceed"
+
+rotated="$(fresh_approval)" || exit 1
+PYTHONPATH="$LIB" python3 -c 'import palwarden_lifecycle as l; l.write_state("unsafe", rotate=True, force=True)' || exit 1
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$rotated" 2>&1)"
+assert_ne "$?" "0" "restore rejects a confirmation after lifecycle generation changes"
+assert_eq "$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")" "$before_replay" "expired and generation-stale previews invoke no service or backup action"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt")" "NEW PROGRESS" "expired and generation-stale previews do not touch the world"
+
+failed_start="$(fresh_approval)" || exit 1
+out="$(STUB_START_RC=1 PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$failed_start" 2>&1)"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt")" "GOOD" "start failure occurs after the world swap"
+assert_contains "$out" "start" "failed start-command path tried to start the restored world"
+before_replay="$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")"
+printf 'AFTER FAILED START\n' > "$SAVED/SaveGames/marker.txt"
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$failed_start" 2>&1)"
+assert_ne "$?" "0" "restore confirmation is consumed even when startup fails"
+assert_eq "$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")" "$before_replay" "failed-start replay invokes no additional backup, stop or start"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt")" "AFTER FAILED START" "failed-start replay leaves the world untouched"
+
+timed_out="$(fresh_approval)" || exit 1
+out="$(STUB_API_RC=1 PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --startup-timeout 0 --acknowledge-downgrade "$timed_out" 2>&1)"
+assert_ne "$?" "0" "a successful start followed by a readiness timeout fails restore"
+assert_contains "$out" "not become ready" "readiness timeout is distinct from a failed start command"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt")" "GOOD" "readiness timeout occurs after the world swap"
+before_replay="$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")"
+printf 'AFTER READINESS TIMEOUT\n' > "$SAVED/SaveGames/marker.txt"
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" --acknowledge-downgrade "$timed_out" 2>&1)"
+assert_ne "$?" "0" "readiness timeout does not make a spent confirmation reusable"
+assert_eq "$(cat "$LOGD/backup.log" "$LOGD/stop.log" "$LOGD/systemctl.log")" "$before_replay" "readiness-timeout replay invokes no additional backup, stop or start"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt")" "AFTER READINESS TIMEOUT" "readiness-timeout replay leaves the world untouched"
+assert_eq "$(PYTHONPATH="$LIB" python3 -c 'import palwarden_lifecycle as l; print(l.read_state()["status"])')" "unsafe" "rejections preserve the unsafe lifecycle fence"
+
+# A retained world stamped with an equal build remains restorable. The new
+# check must not turn generic refusal into the default for all provenance.
+printf '%s\n' '"AppState" { "appid" "2394010" "StateFlags" "4" "buildid" "100" }' \
+  > "$WORK/install/steamapps/appmanifest_2394010.acf"
+out="$(PALWORLD_INSTALL_DIR="$WORK/install" run --restore "$NAME" 2>&1)"
+assert_eq "$?" "0" "same-build ordinary restore succeeds: $out"
+assert_eq "$(cat "$SAVED/SaveGames/marker.txt" 2>/dev/null)" "GOOD" "same-build restore installs the incoming world"
+
 # ===========================================================================
 # argparse surface
 # ===========================================================================
@@ -489,6 +608,45 @@ assert_ne "$?" "0" "--import and --restore together are refused"
 out="$(run --import "$NAME" --wait 30 2>&1)"
 assert_ne "$?" "0" "--wait is refused alongside --import"
 assert_contains "$out" "--restore only" "the --wait/--import clash names the reason"
+
+# The paired controller supplies a real borrowed flock. Supervision and REST
+# are fixtures; the archive, scratch, world replacement and safety tar are real.
+mkdir -p "$WORK/sv/palworld-server"
+touch "$WORK/sv/palworld-server/down"
+printf '%s\n' '#!/bin/sh' 'printf "%s\n" "${STUB_SV_STATE:-false false false -1}"' > "$STUBS/s6-svstat"
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$STUBS/s6-svwait"
+chmod +x "$STUBS/s6-svstat" "$STUBS/s6-svwait"
+paired() {
+  PALWARDEN_CONTAINER=1 PALWARDEN_MODE=embedded PALWARDEN_S6_SVC_DIR="$WORK/sv" \
+    PATH="$STUBS:$PATH" STUB_SAFETY_SAVED="$SAVED" \
+    harness paired "" --restore "$NAME" --paired-digest "$1"
+}
+reset_all; populate_world; stage
+mkdir -p "$SAVED/Config"
+printf 'current config\n' > "$SAVED/Config/previous.ini"
+digest="$(sha256sum "$BK/$NAME")"; digest="${digest%% *}"
+out="$(run --restore "$NAME" --paired-digest "$digest" 2>&1)"
+assert_ne "$?" "0" "paired restore without controller ownership is refused"
+assert_contains "$out" "borrowed lifecycle" "missing controller is diagnosed"
+stage "$WORK/evil.tar.gz"
+out="$(paired "$digest" 2>&1)"
+assert_ne "$?" "0" "a valid replacement archive with the same name is refused"
+assert_contains "$out" "digest mismatch" "pinned bytes are checked against the scratch copy"
+assert_eq "$(< "$SAVED/SaveGames/old.sav")" "PREVIOUS" "rejected archive cannot replace the world"
+assert_eq "$(< "$LOGD/backup.log")" "" "rejected archive creates no safety backup"
+stage
+out="$(STUB_SV_STATE='true true true 123' paired "$digest" 2>&1)"
+assert_ne "$?" "0" "paired restore refuses an already running server"
+assert_contains "$out" "confirmed stopped" "the supervisor refusal is diagnosed"
+out="$(paired "$digest" 2>&1)"
+assert_eq "$?" "0" "paired restore succeeds for an exact stopped pair: $out"
+assert_eq "$(< "$SAVED/SaveGames/marker.txt")" "GOOD" "paired restore lands the matching backup bytes"
+assert_eq "$(replaced_trees)" "1" "prior live tree is retained pending controller readiness"
+assert_eq "$(tar -xOf "$BK/palworld-save-20260101T000000Z.tar.gz" SaveGames/old.sav 2>/dev/null)" \
+  "PREVIOUS" "fresh safety archive contains the pre-rollback world"
+assert_eq "$(< "$LOGD/stop.log")$(< "$LOGD/systemctl.log")$(< "$LOGD/api.log")" "" \
+  "paired restore never independently stops or starts the game"
+assert_eq "$(scratch_entries)" "0" "paired restore cleans the private scratch copy"
 
 # ===========================================================================
 # the happy path

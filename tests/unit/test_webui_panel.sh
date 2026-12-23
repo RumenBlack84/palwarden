@@ -177,7 +177,7 @@ async function takeJob(action, ms) {
     await sleep(50);
   }
 }
-function finishJob(job, ok, output) {
+function finishJob(job, ok, output, result) {
   const p = path.join(JOBS, job.id + ".json");
   const j = JSON.parse(fs.readFileSync(p, "utf8"));
   if (ok && job.action === "palwarden_config_save") {
@@ -198,6 +198,7 @@ function finishJob(job, ok, output) {
   j.exit_code = ok ? 0 : 3;
   j.output = output;
   j.finished_at = Math.floor(Date.now() / 1000);
+  Object.assign(j, result || {});
   fs.writeFileSync(p, JSON.stringify(j));
 }
 function jobCount() {
@@ -389,6 +390,117 @@ async function main() {
   if (!await waitFor("the out-of-range save surfaces the server's 400",
                      () => statusPill() === "ERROR" && statusText().indexOf("out of range") !== -1)) { return finish(dom); }
   check("a refused PUT queued nothing", jobCount() === 5);  // + the admitted wake
+
+  // --- phase 9: inspect and explicitly confirm a paired release rollback ---
+  const target = "200-01234567";
+  const archive = "palworld-save-20261221T020355Z.tar.gz";
+  check("rollback is disabled before preview", el("rollback-apply") && el("rollback-apply").disabled);
+  if (!el("rollback-release")) return finish(dom);
+  check("the dashboard can discover retained releases", el("recovery-list") !== null);
+  if (!el("recovery-list")) return finish(dom);
+  el("recovery-list").click();
+  const snapshot = await takeJob("recovery_status");
+  if (!snapshot) return finish(dom);
+  finishJob(snapshot, true, "", { recovery_status: {
+    active: "201-abcdef01", install: "verified", fence: "clear", pins: "checked",
+    candidates: [{ release: target, archive }],
+  }});
+  if (!await waitFor("retained release appears in the selector",
+                     () => el("rollback-candidates").querySelector('option[value="' + target + '"]'))) return finish(dom);
+  check("discovery shows the current release without enabling Apply",
+        el("recovery-status").textContent.includes("201-abcdef01") && el("rollback-apply").disabled);
+  setVal("rollback-candidates", target);
+  check("selecting the discovered pair fills the release ID", el("rollback-release").value === target);
+  el("rollback-preview").click();
+  const preview = await takeJob("rollback_preview");
+  if (!preview) return finish(dom);
+  const previewRequest = lastRequest("POST", "/api/jobs");
+  check("rollback preview API receives only the selected identifier",
+        JSON.stringify(jsonBody(previewRequest)) ===
+          JSON.stringify({ action: "rollback_preview", params: { release: target } }));
+  check("preview uses the authenticated mutation path", previewRequest.headers["x-palwarden-token"] === TOKEN);
+  finishJob(preview, true, "", { rollback_preview: {
+    preview: preview.id, active: "201-abcdef01", target, archive,
+  }});
+  if (!await waitFor("paired preview enables rollback", () => !el("rollback-apply").disabled)) return finish(dom);
+  check("preview shows both release IDs and pinned backup", ["201-abcdef01", target, archive]
+        .every((value) => el("rollback-details").textContent.includes(value)));
+  const beforeConfirmCount = jobCount();
+  win.confirm = () => false;
+  el("rollback-apply").click();
+  check("declining rollback submits nothing", jobCount() === beforeConfirmCount);
+  setVal("rollback-release", "199-01234567");
+  check("editing the selection invalidates the old preview",
+        el("rollback-apply").disabled && el("rollback-details").hidden);
+  setVal("rollback-release", target);
+  check("typing the same release again does not resurrect the old preview", el("rollback-apply").disabled);
+  el("rollback-preview").click();
+  const freshPreview = await takeJob("rollback_preview");
+  if (!freshPreview) return finish(dom);
+  finishJob(freshPreview, true, "", { rollback_preview: {
+    preview: freshPreview.id, active: "201-abcdef01", target, archive,
+  }});
+  if (!await waitFor("fresh preview enables apply", () => !el("rollback-apply").disabled)) return finish(dom);
+  let warning = "";
+  win.confirm = (message) => { warning = message; return true; };
+  el("rollback-apply").click();
+  const apply = await takeJob("rollback_apply");
+  if (!apply) return finish(dom);
+  check("the confirmation warns about lost progress and identifies the archive",
+        warning.includes("progress") && warning.includes(archive));
+  check("apply requests the server preview without archive paths or confirmation bindings",
+        JSON.stringify(jsonBody(lastRequest("POST", "/api/jobs"))) ===
+          JSON.stringify({ action: "rollback_apply", params: { preview: freshPreview.id, confirm: true } }));
+  check("only one rollback apply was submitted after accepting the warning",
+        requests.filter((r) => r.method === "POST" && (jsonBody(r) || {}).action === "rollback_apply").length === 1);
+  finishJob(apply, true, "Rolled back to " + target + "; game remains asleep.");
+  if (!await waitFor("rollback reports observed success",
+                     () => el("rollback-status").textContent.includes("game remains asleep"))) return finish(dom);
+  check("a terminal result cannot reuse the preview", el("rollback-apply").disabled);
+
+  // --- phase 10: reinstall only the public build returned by the worker ----
+  check("reinstall apply starts disabled", el("reinstall-apply") && el("reinstall-apply").disabled);
+  if (!el("reinstall-preview")) return finish(dom);
+  el("reinstall-preview").click();
+  const reinstallPreview = await takeJob("reinstall_preview");
+  if (!reinstallPreview) return finish(dom);
+  check("reinstall preview sends no client-side build or path",
+        JSON.stringify(jsonBody(lastRequest("POST", "/api/jobs"))) ===
+          JSON.stringify({ action: "reinstall_preview", params: {} }));
+  check("parallel rollback is disabled while reinstall preview runs", el("rollback-preview").disabled);
+  finishJob(reinstallPreview, true, "", { reinstall_preview: {
+    preview: reinstallPreview.id, active: target, target_build: "203",
+  }});
+  if (!await waitFor("verified public build enables reinstall", () => !el("reinstall-apply").disabled)) return finish(dom);
+  check("reinstall preview displays its active release and exact public target",
+        el("reinstall-details").textContent.includes(target) && el("reinstall-details").textContent.includes("203"));
+  warning = "";
+  el("reinstall-apply").click();
+  const reinstallApply = await takeJob("reinstall_apply");
+  if (!reinstallApply) return finish(dom);
+  check("reinstall warning names the public build and explains save preservation",
+        warning.includes("203") && warning.includes("save"));
+  check("reinstall apply sends only the one-use preview selector and confirmation",
+        JSON.stringify(jsonBody(lastRequest("POST", "/api/jobs"))) === JSON.stringify({
+          action: "reinstall_apply", params: { preview: reinstallPreview.id, confirm: true },
+        }));
+  finishJob(reinstallApply, false, "the Steam public build changed since preview; request a fresh reinstall preview.");
+  if (!await waitFor("reinstall surfaces server refusal", () => el("reinstall-status").textContent.includes("failed"))) return finish(dom);
+  check("reinstall refusal is visible and its preview is not reusable",
+        el("reinstall-apply").disabled && el("recovery-log").textContent.includes("public build changed"));
+  check("the UI never retries an apply on refusal",
+        requests.filter((r) => r.method === "POST" && (jsonBody(r) || {}).action === "reinstall_apply").length === 1);
+
+  el("recovery-list").click();
+  const pending = await takeJob("recovery_status");
+  if (!pending) return finish(dom);
+  finishJob(pending, true, "", { recovery_status: {
+    active: target, install: "repairable", fence: "journal_pending", pins: "checked", candidates: [],
+  }});
+  if (!await waitFor("pending transaction is surfaced",
+                     () => el("recovery-status").textContent.includes("pending"))) return finish(dom);
+  check("pending transaction disables both preview controls",
+        el("reinstall-preview").disabled && el("rollback-preview").disabled);
 
   return finish(dom);
 }

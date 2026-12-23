@@ -93,9 +93,24 @@ for filename in ('ci.yml', 'release.yml'):
         assert 'Changelog entry exists for this tag' in unit
         assert 'tests/check_discord_release_compose.py' in unit
         assert needs(workflow['docker']) == {'tests'}
-        assert needs(workflow['release']) == {'tests', 'docker'}
+        assert 'release' not in workflow
         assert 'bash .github/scripts/publish_images.sh' in workflow['docker']
-        assert '--verify-tag' in workflow['release']
+        assert 'actions/upload-artifact@v4' in workflow['docker']
+        assert 'if-no-files-found: error' in workflow['docker']
+        assert 'overwrite: false' in workflow['docker']
+        promotion = jobs(root / '.github/workflows/promote-release.yml')
+        assert needs(promotion['aliases']) == {'preflight'}
+        assert needs(promotion['release']) == {'aliases'}
+        for job in promotion.values():
+            assert "github.ref == 'refs/heads/master' && github.ref_protected" in job
+            assert "github.repository == 'RumenBlack84/palwarden'" in job
+            assert "github.event_name == 'workflow_dispatch'" in job
+            assert 'persist-credentials: false' in job
+        assert 'packages: write' not in promotion['preflight']
+        assert 'packages: write' in promotion['aliases']
+        assert 'contents: write' not in promotion['aliases']
+        assert 'contents: write' in promotion['release']
+        assert 'packages: write' not in promotion['release']
 print('workflow source contracts and aggregate status combinations passed')
 PY
 rc=$?

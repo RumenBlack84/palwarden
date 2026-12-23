@@ -69,7 +69,7 @@ for job in integration_idle integration_core; do
 done
 
 # --- release and local paths never consult the GHA cache ----------------------
-for f in "$REL" "$PUB"; do
+for f in "$REL" "$PUB" "$REPO/.github/workflows/promote-release.yml"; do
   assert_file_not_contains "$f" 'type=gha' "release path must not use the GHA cache: $f"
   assert_file_not_contains "$f" 'PALWARDEN_DISCORD_CACHE' "release path must not opt into the cache: $f"
   assert_file_not_contains "$f" 'buildx build' "release path keeps plain docker builds: $f"

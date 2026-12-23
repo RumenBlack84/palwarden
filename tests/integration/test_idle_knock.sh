@@ -125,6 +125,14 @@ head -c 2 "$FAKE_SRC/Pal/Binaries/Linux/PalServer-Linux-Shipping" | grep -q '#!'
 itest_copy_fixture "$FAKE_SRC" "$SCRATCH/fake-server" \
   || { fail "could not copy the fixture into scratch"; assert_report; exit 1; }
 FAKE="$SCRATCH/fake-server"
+# UPDATE_ON_START=false still requires a verified local Steam payload.
+seed_fixture_manifest() {
+  mkdir -p "$1/steamapps" &&
+    printf '"AppState"\n{\n\t"appid" "2394010"\n\t"StateFlags" "4"\n\t"buildid" "100"\n}\n' \
+      > "$1/steamapps/appmanifest_2394010.acf"
+}
+seed_fixture_manifest "$FAKE" \
+  || { fail 'could not seed the fake install manifest'; assert_report; exit 1; }
 
 echo "  building $IMG ..."
 docker build -q -f "$REPO/docker/Dockerfile" -t "$IMG" "$REPO" >/dev/null 2>&1 \
@@ -302,7 +310,9 @@ p = subprocess.Popen([sys.executable, "-c",
   "import socket,time; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);"
   "s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind((\"0.0.0.0\",8211));"
   "print(s.recvfrom(64))"], stdout=subprocess.PIPE, text=True)
-rc = subprocess.run(["python3","-m","palwarden_lifecycle","acquire","--",
+# This phase models lock contention only. Eager acquisition would publish a
+# transaction with no owner to complete it and correctly fence the next start.
+rc = subprocess.run(["python3","-m","palwarden_lifecycle","acquire","--lock-only","--",
   "sh", "-c", "touch /tmp/itest-maintenance-ready; sleep 12"]).returncode
 sys.exit(rc)' >/dev/null 2>&1
 docker exec "$C" sh -c 'for i in $(seq 1 100); do test -f /tmp/itest-maintenance-ready && exit 0; sleep 0.1; done; exit 1' \
@@ -493,6 +503,7 @@ before_mode="$(docker exec "$CC" stat -c '%U:%G:%a' /var/lib/palwarden-ops/palwa
 # Changed env seeds + SAME ops volume, via compose --force-recreate.
 # The compose fixture lives in scratch (never in the repo tree).
 COMPOSE="$SCRATCH/fixture-compose.yaml"
+export PALWARDEN_IDLE_TEST_SERVER="$FAKE"
 cat > "$COMPOSE" <<EOF
 name: $PROJECT
 services:
@@ -510,7 +521,7 @@ services:
       KNOCK_TOKEN: "seed-must-not-override"
       PALWARDEN_OPS_FILE: /var/lib/palwarden-ops/palwarden.env
     volumes:
-      - $FAKE:/opt/palworld/server
+      - \${PALWARDEN_IDLE_TEST_SERVER:?missing fixture server}:/opt/palworld/server
       - $OPS_VOL:/var/lib/palwarden-ops
     ports:
       - "127.0.0.1:$HOSTPORT:8211/udp"
@@ -564,7 +575,9 @@ assert_eq "$after_mode" "$before_mode" "5: ops file ownership/mode preserved acr
 assert_contains "$after_bytes" "synthetic-itest-token-0123456789" "5: saved token survived the recreate"
 assert_contains "$after_bytes" 'IDLE_TIMEOUT="30"' "5: saved IDLE_TIMEOUT (30) beat the new seed (999)"
 
-# Fresh-volume reset is the documented, explicit alternative.
+# Verify fresh seeding on a separate unconverted install. Removing only the
+# ops volume of a managed install loses lifecycle evidence; that combination
+# now correctly refuses boot instead of seeding from the environment.
 # Gated `down` (SOLI-02 RC-1): compose selects by membership labels, so the
 # audit must first prove every live project member is a recorded creation of
 # this run; an unregistered same-name replacement refuses the down and
@@ -580,6 +593,11 @@ vrm_err="$(itest_remove_volume "$OPS_VOL" 2>&1)" \
 # The recreated volume is a NEW resource: create it with a FRESH ownership
 # token so cleanup can again prove the exact incarnation (S5C-01).
 itest_create_volume "$OPS_VOL" || fail "5: fresh ops volume create failed"
+fresh_server="$SCRATCH/fresh-fake-server"
+if ! itest_copy_fixture "$FAKE_SRC" "$fresh_server" || ! seed_fixture_manifest "$fresh_server"; then
+  fail '5: fresh local install fixture could not be prepared'; assert_report; exit 1
+fi
+export PALWARDEN_IDLE_TEST_SERVER="$fresh_server"
 # The EXTERNAL network SURVIVED `down` — the pre-up gate verifies the SAME
 # recorded incarnation still answers the name (no new network is born, and a
 # replacement would be refused instead of adopted — SOLI-02 RC-2).
@@ -592,7 +610,7 @@ CC="$(docker compose -f "$COMPOSE" ps -q palwarden)"
 docker cp "$STUB" "$CC":/stub.py >/dev/null
 docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 fresh="$(docker exec "$CC" cat /var/lib/palwarden-ops/palwarden.env)"
-assert_contains "$fresh" 'IDLE_TIMEOUT="999"' "5: deleted volume re-seeds from the environment"
+assert_contains "$fresh" 'IDLE_TIMEOUT="999"' "5: new install with fresh ops volume seeds from the environment"
 assert_contains "$fresh" 'KNOCK_TOKEN="seed-must-not-override"' "5: fresh seed carries the new token"
 
 # =============================================================================

@@ -315,11 +315,23 @@ function formatWhen(epochSeconds){
 // Pure so the exact words an operator is asked to agree to are testable without a
 // browser: what the second delete dialog says when the archive is the last one is
 // a requirement, not a detail.
-function restoreMessage(entry){
+function backupBuildLabel(entry){
+  const meta=entry.provenance;
+  if(!meta || typeof meta.build!=='string' || !/^[1-9][0-9]{0,19}$/.test(meta.build)) return 'Build unknown';
+  if(meta.source==='installed-only') return 'Installed build at backup: '+meta.build;
+  if(meta.source==='last-known-world') return 'Reported world build: '+meta.build;
+  return 'Build unknown';
+}
+function restoreMessage(entry, preview){
+  const label=preview ? backupBuildLabel({provenance:{source:preview.source, build:preview.world_build}}) : backupBuildLabel(entry);
+  const target=preview ? ' Target build: '+(preview.target_build || 'unknown')+'.' : '';
+  const warning=preview?.status==='downgrade'
+    ? ' The older game may not read this newer save correctly. Only proceed if you accept that risk.' : '';
   return 'Restoring '+entry.name+' ('+formatBytes(entry.bytes)+', '+formatWhen(entry.modified)+
     ') stops the Palworld server: every player online is disconnected. The current world '+
     'is archived first, so this is reversible — that safety archive appears in this list '+
-    'when the job finishes. The server is started again afterwards.';
+    'when the job finishes. The server is started again afterwards. '+label+'.'+target+
+    ' This is archive metadata, not proof of compatibility. Restore does not change the installed game build.'+warning;
 }
 function deleteFirstMessage(entry){
   return 'Delete '+entry.name+'? It is '+formatBytes(entry.bytes)+', made '+
@@ -376,7 +388,7 @@ function renderArchives(list){
     const sizeCell=document.createElement('span');
     sizeCell.textContent=formatBytes(entry.bytes);
     const whenCell=document.createElement('span');
-    whenCell.textContent=formatWhen(entry.modified);
+    whenCell.textContent=formatWhen(entry.modified)+' · '+backupBuildLabel(entry);
     const actions=document.createElement('div');
     // A link, not a job: the download is a plain authenticated GET.
     const dl=document.createElement('a');
@@ -657,7 +669,7 @@ async function pollJob(id){
   return {outcome:'expired'};
 }
 
-// Returns {ok, error, id} rather than nothing, because two callers need the
+// Returns {ok, error, id, job} rather than nothing, because callers need the
 // outcome: the schedule card shows the worker's refusal verbatim, and the list
 // only refreshes when something actually changed.
 async function runJob(action, params){
@@ -686,7 +698,7 @@ async function runJob(action, params){
     if(job.output) log(String(job.output));
     if(job.state==='succeeded'){
       log(action+' succeeded'); toast(true, action+' succeeded');
-      return {ok:true, id:id};
+      return {ok:true, id:id, job:job};
     }
     const msg=action+' failed (exit '+String(job.exit_code)+'); see the log above';
     log(msg); toast(false, msg); return {ok:false, error:msg, id:id};
@@ -735,10 +747,40 @@ async function createBackup(){
   if(res.ok) await loadArchives();
 }
 
+function checkedRestorePreview(result, name){
+  const job=result.job;
+  const p=job?.restore_preview;
+  if(job?.id!==result.id || job?.action!=='backup_restore_preview' || p?.archive!==name) return null;
+  const validBuild=value=>typeof value==='string' && /^[1-9][0-9]{0,19}$/.test(value);
+  if(!['unknown','installed-only','last-known-world'].includes(p.source) ||
+      (p.source==='unknown' ? p.world_build!==null : !validBuild(p.world_build)) ||
+      (p.target_build!==null && !validBuild(p.target_build))) return null;
+  let status='unknown';
+  if(p.source==='last-known-world' && p.target_build!==null){
+    status=p.world_build===p.target_build ? 'same-build' :
+      (BigInt(p.world_build)>BigInt(p.target_build) ? 'downgrade' : 'newer-target');
+  }
+  const validAck=status==='downgrade' ?
+    typeof p.acknowledgment==='string' && /^[0-9a-f]{64}$/.test(p.acknowledgment) : p.acknowledgment===null;
+  return p.status===status && validAck ? p : null;
+}
+
 async function restoreArchive(entry){
-  const okToGo=await openConfirm('confirm-restore', null, restoreMessage(entry), null);
-  if(!okToGo){ log('restore of '+entry.name+' cancelled; nothing was sent'); return; }
-  const res=await runJob('backup_restore', {backup: entry.name, confirm: true});
+  const result=await runJob('backup_restore_preview', {backup: entry.name});
+  if(!result.ok) return;
+  const preview=checkedRestorePreview(result, entry.name);
+  if(!preview){
+    const msg='No matching restore preview was returned. No restore was submitted.';
+    log(msg); toast(false, msg); return;
+  }
+  const downgrade=preview.status==='downgrade';
+  const okToGo=await openConfirm('confirm-restore',
+    downgrade ? 'Restore a newer save onto an older game build?' : 'Restore this archive over the live world?',
+    restoreMessage(entry, preview),
+    downgrade ? 'Accept downgrade risk and restore' : 'Stop the server and restore');
+  if(!okToGo){ log('restore of '+entry.name+' cancelled; no restore was submitted'); return; }
+  const approval=downgrade ? {acknowledgment: preview.acknowledgment} : {};
+  const res=await runJob('backup_restore', {backup: entry.name, confirm: true, ...approval});
   // Even a failed restore may have written the safety archive, so refresh either
   // way: the list is how the operator finds it.
   await loadArchives();

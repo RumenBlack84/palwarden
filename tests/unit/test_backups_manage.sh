@@ -37,6 +37,7 @@ BACKUPS="$WORK/backups"
 SCHED="$WORK/backup.env"
 STUB="$WORK/sbin"
 LOG="$WORK/backup-invoked.log"
+export PALWARDEN_BACKUP_LOCK="$WORK/backup.lock"
 mkdir -p "$BACKUPS" "$STUB"
 
 # Stands in for the real sbin/palworld-backup: records the argv it was called with
@@ -765,7 +766,7 @@ rm -f "$SCHED"
 MUTDIR="$WORK/mutant"
 mkdir -p "$MUTDIR/sbin" "$MUTDIR/lib"
 cp "$DIR/../../sbin/palworld-backups" "$MUTDIR/sbin/palworld-backups"
-cp "$DIR/../../lib/palwarden_archive.py" "$MUTDIR/lib/palwarden_archive.py"
+cp "$DIR/../../lib/"{palwarden_archive,palwarden_backup_lock,palwarden_backup_pins,palwarden_release_pointer}.py "$MUTDIR/lib/"
 chmod +x "$MUTDIR/sbin/palworld-backups"
 
 occurrences="$(grep -c '^            if not trustworthy:$' "$MUTDIR/sbin/palworld-backups")"

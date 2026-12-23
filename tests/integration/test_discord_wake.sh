@@ -68,6 +68,7 @@ BOT_IMG="pw-s5a-bot-${TAG}"
 SCRATCH="${PW_S5A_SCRATCH:-$(mktemp -d "${TMPDIR:-/tmp}/pws5a.XXXXXX")}"
 mkdir -p "$SCRATCH"
 chmod 700 "$SCRATCH"
+ITEST_SCRATCH="$SCRATCH"  # the shared fixture-copy guard uses this suite's private root
 # Ephemeral Buildx builder for the opt-in GHA cache seam (see pw_build_fixture
 # below); empty means "this run created no builder" and cleanup removes it.
 PW_CACHE_BUILDER=""
@@ -192,6 +193,14 @@ cp "$REPO/tests/fixtures/rest-stub.py" "$STUB"
 chmod -R u+w "$FAKE"
 head -c 2 "$FAKE/Pal/Binaries/Linux/PalServer-Linux-Shipping" | grep -q '#!' \
   || { fail "fixture is not the fake script (SteamCMD debris in $FAKE?)"; assert_report; exit 1; }
+# UPDATE_ON_START=false still requires a verified local Steam payload.
+seed_fixture_manifest() {
+  mkdir -p "$1/steamapps" &&
+    printf '"AppState"\n{\n\t"appid" "2394010"\n\t"StateFlags" "4"\n\t"buildid" "100"\n}\n' \
+      > "$1/steamapps/appmanifest_2394010.acf"
+}
+seed_fixture_manifest "$FAKE" \
+  || { fail 'could not seed the fake install manifest'; assert_report; exit 1; }
 
 # Synthetic sentinel credentials (never printed).
 WAKE_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
@@ -546,8 +555,11 @@ assert_contains "$dep_out" "DEP_LICENSES_OK" "0: all 11 dependency license texts
 # =============================================================================
 itest_create_volume "$P"-dis-ops || { fail "1: could not create the ops volume with a creation token"; assert_report; exit 1; }
 log_owned "volume $P-dis-ops"
+DIS_FAKE="$SCRATCH/fake-server-disabled"
+itest_copy_fixture "$FAKE" "$DIS_FAKE" \
+  || { fail '1: could not prepare the disabled-base game fixture'; assert_report; exit 1; }
 DIS_ID="$(docker run -d --name "$P"-dis \
-  -v "$FAKE":/opt/palworld/server -v "$P"-dis-ops:/var/lib/palwarden-ops \
+  -v "$DIS_FAKE":/opt/palworld/server -v "$P"-dis-ops:/var/lib/palwarden-ops \
   -e UPDATE_ON_START=false -e ADMIN_PASSWORD="$PW_IT" \
   -e KNOCK_ENABLED=false -e IDLE_TIMEOUT=0 -e UPDATE_CHECK=false \
   -e FPS_SAMPLE_INTERVAL=3600 \
@@ -593,12 +605,21 @@ if [ "$ext_rc" != 0 ] && printf '%s' "$ext_out" | grep -qi "embedded"; then
 else
   fail "1b: external+enabled not refused (rc=$ext_rc): $ext_out"
 fi
-nocred_out="$(docker run --rm -v "$FAKE":/opt/palworld/server \
-   -e UPDATE_ON_START=false -e PALWARDEN_WAKE_ENABLED=true "$MAIN_IMG" 2>&1)"; nocred_rc=$?
-if [ "$nocred_rc" != 0 ] && printf '%s' "$nocred_out" | grep -qi "credential"; then
+# The missing-credential check must reach the credential gate, not a managed
+# boot refusal caused by reusing somebody else's game tree without its ops.
+NOCRED_FAKE="$SCRATCH/fake-server-nocred"
+itest_copy_fixture "$FAKE" "$NOCRED_FAKE" \
+  || { fail '1b: could not prepare the missing-credential game fixture'; assert_report; exit 1; }
+NOCRED_ID="$(itest_run "$P-nocred" --network none -v "$NOCRED_FAKE":/opt/palworld/server \
+   -e UPDATE_ON_START=false -e PALWARDEN_WAKE_ENABLED=true "$MAIN_IMG")" \
+  || { fail '1b: could not allocate the missing-credential container'; assert_report; exit 1; }
+nocred_rc="$(timeout 45 docker wait "$NOCRED_ID")"; nocred_wait_rc=$?
+nocred_out="$(docker logs "$NOCRED_ID" 2>&1)"
+itest_remove_container "$P-nocred" || fail '1b: could not remove the missing-credential container'
+if [ "$nocred_wait_rc:$nocred_rc" = '0:65' ] && printf '%s' "$nocred_out" | grep -qi 'credential file .* is missing'; then
   pass "1b: enabled without credential fails boot (rc=$nocred_rc)"
 else
-  fail "1b: enabled-without-credential not refused (rc=$nocred_rc): $nocred_out"
+  fail "1b: missing-credential refusal not observed (wait=$nocred_wait_rc, rc=$nocred_rc): $nocred_out"
 fi
 
 # =============================================================================

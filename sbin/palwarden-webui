@@ -61,6 +61,7 @@ import palwarden_jobs as jobs  # noqa: E402
 # (palworld-restore, palwarden-jobd) decides the same thing again about the same
 # bytes. Two copies of ARCHIVE_RE would drift and only one would get the next fix.
 import palwarden_archive as archive  # noqa: E402
+import palwarden_boot_maintenance as boot_maintenance  # noqa: E402
 # Same single-implementation rule for the wake fence's inputs: the lifecycle
 # state/generation this server reads at wake admission is the exact file the
 # root worker and the controllers write, and the ops config this server
@@ -803,7 +804,10 @@ def ep_backups(_query: dict) -> dict:
     filter by, and nothing in the snapshot flow takes a name back from this
     listing either.
     """
-    return _list_dir(SAVE_BACKUP_DIR, name_ok=archive.valid_archive_name)
+    result = _list_dir(SAVE_BACKUP_DIR, name_ok=archive.valid_archive_name)
+    for entry in result["data"]:
+        entry["provenance"] = archive.peek_backup_provenance(SAVE_BACKUP_DIR / entry["name"])
+    return result
 
 
 def ep_snapshots(_query: dict) -> dict:
@@ -1390,6 +1394,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not isinstance(action, str):
             self._send_json(400, {"ok": False, "error": "action must be a string"})
             return
+        if boot_maintenance.recovery_only() and not boot_maintenance.allowed_action(action):
+            self._reject_boot_maintenance_write()
+            return
         params = payload.get("params")
         if params is None:
             params = {}
@@ -1582,6 +1589,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not self._authenticated():
             return
         path = urllib.parse.urlparse(self.path).path
+        if path != "/api/jobs" and self._reject_boot_maintenance_write():
+            return
         if path == "/api/backups/upload":
             try:
                 self._upload()
@@ -1607,6 +1616,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_PUT(self) -> None:  # noqa: N802
         if not self._authenticated():
             return
+        if self._reject_boot_maintenance_write():
+            return
         path = urllib.parse.urlparse(self.path).path
         if path != "/api/palwarden-config":
             self._reject(404, "unknown endpoint")
@@ -1618,6 +1629,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:  # never leak a traceback to the browser
             self._send_json_safely(500, {"ok": False,
                                          "error": f"internal error: {exc}"})
+
+    def _reject_boot_maintenance_write(self) -> bool:
+        if not boot_maintenance.recovery_only():
+            return False
+        permitted = "Only recovery status is available" if boot_maintenance.diagnostics_only() else (
+            "Only game reinstall and recovery status are available")
+        self._reject(503, f"Game boot was refused. {permitted}; no job was queued.")
+        return True
 
     def _save_palwarden_config(self) -> None:
         """PUT /api/palwarden-config: queue a palwarden_config_save job.

@@ -42,12 +42,14 @@ PORT_FULL=18095
 PORT_HUGE=18094
 PORT_BADPERM=18093
 PORT_INF=18092
+PORT_MAINTENANCE=18091
 PID=""
 PID_SLOW=""
 PID_FULL=""
 PID_HUGE=""
 PID_BADPERM=""
 PID_INF=""
+PID_MAINTENANCE=""
 cleanup() {
   [ -n "$PID" ] && kill "$PID" 2>/dev/null
   [ -n "$PID_SLOW" ] && kill "$PID_SLOW" 2>/dev/null
@@ -55,6 +57,7 @@ cleanup() {
   [ -n "$PID_HUGE" ] && kill "$PID_HUGE" 2>/dev/null
   [ -n "$PID_BADPERM" ] && kill "$PID_BADPERM" 2>/dev/null
   [ -n "$PID_INF" ] && kill "$PID_INF" 2>/dev/null
+  [ -n "$PID_MAINTENANCE" ] && kill "$PID_MAINTENANCE" 2>/dev/null
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -549,7 +552,37 @@ assert_eq "$(code -u "$CREDS" "http://127.0.0.1:$PORT_BADPERM/api/health")" "200
 for i in $(seq 1 51); do
   printf 'debris' > "$BACKUPS/palworld-save-21000101T000000Z.tar.gz.import.fake$i"
 done
+python3 - "$BACKUPS" <<'EOF'
+import io
+import pathlib
+import sys
+import tarfile
+
+root = pathlib.Path(sys.argv[1])
+for day, payload, metadata_first in (
+    (20, b'{"version":1,"source":"installed-only","build":"12345"}', True),
+    (21, b'{"version":1,"source":"installed-only","build":"1","build":"2"}', True),
+    (22, b'{"version":1,"source":"installed-only","build":"99999"}', False),
+    (23, b' ' * 4097, True),
+):
+    with tarfile.open(root / f"palworld-save-202601{day}T000000Z.tar.gz", "w:gz") as tf:
+        member = tarfile.TarInfo("palwarden-backup.json")
+        member.size = len(payload)
+        if not metadata_first:
+            directory = tarfile.TarInfo("SaveGames")
+            directory.type = tarfile.DIRTYPE
+            tf.addfile(directory)
+        tf.addfile(member, io.BytesIO(payload))
+EOF
 listing="$(body -u "$CREDS" "$U/api/backups")"
+assert_eq "$(jq -c --arg name "$ARCHIVE" '.data[] | select(.name == $name) | .provenance' <<< "$listing")" \
+  'null' 'unreadable or legacy archive header has unknown build'
+assert_eq "$(jq -r '.data[] | select(.name | contains("20260120")) | .provenance.build' <<< "$listing")" \
+  '12345' 'backup listing reports the claimed installed build from the leading member'
+for day in 21 22 23; do
+  assert_eq "$(jq -c --arg stamp "202601$day" '.data[] | select(.name | contains($stamp)) | .provenance' <<< "$listing")" \
+    'null' "listing does not interpret malformed, non-leading, or over-limit header ($day)"
+done
 assert_contains "$listing" "$ARCHIVE" "the listing shows a real archive"
 assert_not_contains "$listing" "$IMPORT_TEMP" \
   "an in-flight import temp file is not listed as a backup"
@@ -942,7 +975,7 @@ else:
         if re.search(r'"disruptive":\s*True', spec):
             names.add("confirm")
         allowed[action] = names
-    for needed in ("backup", "backup_import", "backup_restore", "backup_delete",
+    for needed in ("backup", "backup_import", "backup_restore_preview", "backup_restore", "backup_delete",
                    "backup_schedule_save"):
         if needed not in allowed:
             bad.append("ACTIONS parse missed %s" % needed)
@@ -959,9 +992,9 @@ for action, params in calls:
         bad.append("%s passes a param the worker does not recognise: %s" % (action, key))
     if action in ("backup_delete", "backup_restore") and "confirm: true" not in params:
         bad.append("%s is missing confirm: true" % action)
-    if action in ("backup", "backup_import", "backup_schedule_save") and "confirm" in keys:
+    if action in ("backup", "backup_import", "backup_restore_preview", "backup_schedule_save") and "confirm" in keys:
         bad.append("%s is not disruptive and must not send confirm" % action)
-expected_actions = {"backup", "backup_import", "backup_restore", "backup_delete",
+expected_actions = {"backup", "backup_import", "backup_restore_preview", "backup_restore", "backup_delete",
                     "backup_schedule_save"}
 if seen != expected_actions:
     bad.append("the page enqueues %s, expected %s"
@@ -1024,6 +1057,10 @@ if command -v node >/dev/null 2>&1; then
     js_block "$PAGE" '^function deleteFirstMessage' '^}'
     js_block "$PAGE" '^function deleteFinalMessage' '^}'
     js_block "$PAGE" '^async function deleteArchive' '^}'
+    js_block "$PAGE" '^function backupBuildLabel' '^}'
+    js_block "$PAGE" '^function restoreMessage' '^}'
+    js_block "$PAGE" '^function checkedRestorePreview' '^}'
+    js_block "$PAGE" '^async function restoreArchive' '^}'
   } > "$DEL_JS"
   cat >> "$DEL_JS" <<'EOF'
 
@@ -1031,10 +1068,14 @@ let failures = 0;
 function check(desc, cond) { if (!cond) { failures++; console.log("FAIL: " + desc); } }
 
 // Stubs. Anything that would reach the network or the DOM is recorded instead.
-let dialogs = [], answers = [], posted = [], logs = [], refreshed = 0;
+let dialogs = [], answers = [], posted = [], logs = [], refreshed = 0, previewJob;
 function log(line) { logs.push(String(line)); }
+function toast() {}
 async function loadArchives() { refreshed++; }
-async function runJob(action, params) { posted.push({ action: action, params: params }); return { ok: true, id: "job-1" }; }
+async function runJob(action, params) {
+  posted.push({ action, params });
+  return { ok: true, id: "job-1", job: action === "backup_restore_preview" ? previewJob : null };
+}
 async function openConfirm(id, title, message, okLabel) {
   dialogs.push({ id: id, title: title, message: message, okLabel: okLabel });
   if (!answers.length) throw new Error("openConfirm called more often than the test allowed: " + id);
@@ -1057,6 +1098,31 @@ const ENTRY = { name: "palworld-save-20260101T000000Z.tar.gz", bytes: 150020, mo
   // .toISOString() throws RangeError, and an unguarded throw here takes the whole
   // listing down to "could not list the archives" over one bad mtime.
   check("an absurd but finite date does not throw", formatWhen(1e17) === "unknown date");
+
+  const binding = "a".repeat(64);
+  const preview = {archive: ENTRY.name, source: "last-known-world", world_build: "100",
+    target_build: "99", target_release: "99-abcd0123", status: "downgrade", acknowledgment: binding};
+  const receipt = {id: "job-1", action: "backup_restore_preview", restore_preview: preview};
+  reset([false]); previewJob = receipt;
+  await restoreArchive(ENTRY);
+  check("cancel after preview dispatches no restore", posted.length === 1 && posted[0].action === "backup_restore_preview");
+  check("downgrade confirmation shows both verified preview builds", /world build: 100.*Target build: 99/i.test(dialogs[0]?.message));
+  check("downgrade confirmation names the risk and explicit decision", /older game/i.test(dialogs[0]?.message) && /accept.*downgrade/i.test(dialogs[0]?.okLabel));
+
+  reset([true]); previewJob = receipt;
+  await restoreArchive(ENTRY);
+  check("only explicit confirmation sends the exact downgrade binding", posted.length === 2 &&
+    posted[1].action === "backup_restore" && posted[1].params.acknowledgment === binding && posted[1].params.confirm === true);
+
+  reset([]); previewJob = {...receipt, restore_preview: {...preview, archive: "different.tar.gz"}};
+  await restoreArchive(ENTRY);
+  check("mismatched preview opens no dialog and sends no restore", dialogs.length === 0 && posted.length === 1);
+
+  reset([true]); previewJob = {...receipt, restore_preview: {...preview, source: "unknown", world_build: null,
+    status: "unknown", acknowledgment: null}};
+  await restoreArchive(ENTRY);
+  check("unknown provenance is explicit and never presented as a downgrade", /Build unknown/.test(dialogs[0]?.message) &&
+    !/downgrade/.test(dialogs[0]?.okLabel) && posted[1]?.params.acknowledgment === undefined);
 
   // STEP 1 -> cancel: nothing is sent, and only the first dialog was opened.
   reset([false]);
@@ -1109,7 +1175,7 @@ const ENTRY = { name: "palworld-save-20260101T000000Z.tar.gz", bytes: 150020, mo
 })();
 EOF
   del_out="$(node "$DEL_JS" 2>&1)"
-  assert_eq "$del_out" "OK" "deleteArchive() extracted from the page really is three steps"
+  assert_eq "$del_out" "OK" "the extracted restore and delete actions require the expected confirmation steps"
 
   # --- node: the row renderer, against a hostile archive name --------------
   # The API would refuse this name, which is exactly why the renderer is driven
@@ -1118,6 +1184,8 @@ EOF
   {
     js_block "$PAGE" '^function formatBytes' '^}'
     js_block "$PAGE" '^function formatWhen' '^}'
+    js_block "$PAGE" '^function backupBuildLabel' '^}'
+    js_block "$PAGE" '^function restoreMessage' '^}'
     grep '^function el(' "$PAGE"
     js_block "$PAGE" '^function restoreListFocus' '^}'
     js_block "$PAGE" '^function renderArchives' '^}'
@@ -1195,10 +1263,10 @@ check("an empty list renders one node", ROOT.children.length === 1);
 check("the empty list says 'No backups yet'", ROOT.children[0]._text === "No backups yet");
 check("the empty placeholder is pw-empty", ROOT.children[0].className === "pw-empty");
 
-renderArchives([
-  { name: HOSTILE, bytes: 1536, modified: 1767225600 },
-  { name: "palworld-save-20260102T000000Z.tar.gz", bytes: 150020, modified: 1785159909 },
-]);
+const LEGACY = { name: HOSTILE, bytes: 1536, modified: 1767225600 };
+const KNOWN = { name: "palworld-save-20260102T000000Z.tar.gz", bytes: 150020, modified: 1785159909,
+  provenance: {source: "installed-only", build: "12345"} };
+renderArchives([LEGACY, KNOWN]);
 check("one row per archive", ROOT.children.length === 2);
 const nodes = walk(ROOT, []);
 const texts = nodes.map(n => n._text);
@@ -1207,8 +1275,10 @@ check("no node holds an escaped or partial version of it",
       !texts.some(t => t !== HOSTILE && t.indexOf("<img") !== -1));
 check("nothing double-escapes the name", !texts.some(t => t.indexOf("&lt;") !== -1));
 check("the row shows the formatted size", texts.indexOf("1.5 KiB") !== -1);
-check("the row shows the formatted date", texts.indexOf("2026-01-01 00:00:00Z") !== -1);
-check("the second row shows its own date", texts.indexOf("2026-07-27 13:45:09Z") !== -1);
+check("the legacy row shows its date and unknown build", texts.includes("2026-01-01 00:00:00Z · Build unknown"));
+check("the second row shows its date and installed build", texts.includes("2026-07-27 13:45:09Z · Installed build at backup: 12345"));
+check("ordinary restore warns that it does not change the installed build",
+      /Installed build at backup: 12345.*not proof of compatibility.*does not change the installed game build/.test(restoreMessage(KNOWN)));
 
 const links = nodes.filter(n => n.tag === "a");
 check("each row has a download link", links.length === 2);
@@ -1973,5 +2043,35 @@ elif [ -n "${CI:-}" ]; then
 else
   echo "  (skipping the node checks of the Backups page: node not found)" >&2
 fi
+
+start_server "$PORT_MAINTENANCE" "$WORK/server-maintenance.log" \
+  PALWARDEN_BOOT_MAINTENANCE=1 PALWARDEN_JOBS_DIR="$WORK/maintenance-jobs" \
+  PALWARDEN_UPLOAD_DIR="$WORK/maintenance-uploads"
+PID_MAINTENANCE=$!
+maintenance="http://127.0.0.1:$PORT_MAINTENANCE"
+assert_eq "$(code "$maintenance/api/backups")" '401' 'maintenance still requires authentication'
+assert_eq "$(code -u "$CREDS" "$maintenance/api/backups")" '200' 'maintenance still lists existing backups'
+assert_eq "$(code -u "$CREDS" "$maintenance/api/backups/$ARCHIVE/download")" '200' 'maintenance still exports existing backups'
+for action in rollback_preview graceful_restart backup_delete; do
+  assert_eq "$(code -u "$CREDS" -H "$TOKHDR" --data-binary "{\"action\":\"$action\"}" "$maintenance/api/jobs")" \
+    '503' "maintenance refuses $action at the API"
+done
+assert_eq "$(code -u "$CREDS" -H "$TOKHDR" --data-binary '{}' "$maintenance/api/backups/upload")" \
+  '503' 'maintenance refuses backup uploads'
+assert_eq "$(code -u "$CREDS" -H "$TOKHDR" -X PUT --data-binary '{}' "$maintenance/api/palwarden-config")" \
+  '503' 'maintenance refuses PUT /api/palwarden-config'
+assert_eq "$(find "$WORK/maintenance-jobs" "$WORK/maintenance-uploads" -mindepth 1 -type f -printf '%f\n' 2>/dev/null)" \
+  '' 'maintenance did not queue jobs or stage uploads'
+assert_eq "$(code -u "$CREDS" --data-binary '{"action":"reinstall_preview"}' "$maintenance/api/jobs")" \
+  '403' 'maintenance reinstall still requires a mutation token'
+assert_eq "$(code -u "$CREDS" -H "$TOKHDR" -H 'Origin: https://foreign.invalid' \
+  --data-binary '{"action":"reinstall_preview"}' "$maintenance/api/jobs")" \
+  '403' 'maintenance reinstall still rejects foreign origins'
+assert_eq "$(code -u "$CREDS" -H "$TOKHDR" --data-binary '{"action":"reinstall_apply","params":{}}' "$maintenance/api/jobs")" \
+  '400' 'maintenance reinstall still requires a preview and confirmation'
+for action in recovery_status reinstall_preview; do
+  assert_eq "$(code -u "$CREDS" -H "$TOKHDR" --data-binary "{\"action\":\"$action\"}" "$maintenance/api/jobs")" \
+    '202' "maintenance admits $action"
+done
 
 assert_report

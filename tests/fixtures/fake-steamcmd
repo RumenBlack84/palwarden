@@ -10,6 +10,18 @@ if printf '%s' "$args" | grep -q ' +app_update '; then
   if [[ -n "${STUB_INSTALL_LOG:-}" ]]; then
     printf 'app_update\n' >> "$STUB_INSTALL_LOG" || exit 1
   fi
+  # Opt-in, bounded pre-cutover handshake. Only the disposable test control
+  # mount can arm it; publishing the PID proves app_update was actually entered.
+  if [[ -n "${STUB_STAGE_GATE:-}" && -e "$STUB_STAGE_GATE/armed" ]]; then
+    printf '%s\n' "$$" > "$STUB_STAGE_GATE/entered.tmp" || exit 1
+    mv "$STUB_STAGE_GATE/entered.tmp" "$STUB_STAGE_GATE/entered" || exit 1
+    released=0
+    for ((gate_tick=0; gate_tick<600; gate_tick++)); do
+      if [[ -e "$STUB_STAGE_GATE/release" ]]; then released=1; break; fi
+      sleep .1
+    done
+    [[ "$released" == 1 ]] || { echo 'fixture staging gate expired' >&2; exit 43; }
+  fi
   if [[ "${STUB_INSTALL_MODE:-}" == "fail" ]]; then
     printf 'incomplete\n' > "$dir/.fake-partial-install"
     exit 42
@@ -21,6 +33,13 @@ if printf '%s' "$args" | grep -q ' +app_update '; then
   if [[ "${STUB_INSTALL_MODE:-}" == "stale" ]]; then
     echo "Success! App '2394010' fully installed."
     exit 0
+  fi
+  if [[ -n "${STUB_PAYLOAD_DIR:-}" ]]; then
+    # A clean stage starts empty. Seed only executable content, never a world
+    # or an installed manifest belonging to the source fixture.
+    mkdir -p "$dir/Pal/Binaries" || exit 1
+    cp "$STUB_PAYLOAD_DIR/PalServer.sh" "$dir/PalServer.sh" || exit 1
+    cp -R "$STUB_PAYLOAD_DIR/Pal/Binaries/." "$dir/Pal/Binaries/" || exit 1
   fi
   mkdir -p "$dir/steamapps"
   printf '"AppState"\n{\n\t"appid" "2394010"\n\t"StateFlags" "%s"\n\t"buildid" "%s"\n}\n' \

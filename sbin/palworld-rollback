@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+"""Preview or apply a paired game release and world rollback."""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+sys.path.insert(0, "/usr/local/lib")
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import palwarden_lifecycle as lifecycle  # noqa: E402
+from palwarden_backup_pins import BackupPins  # noqa: E402
+from palwarden_release_journal import Journal  # noqa: E402
+from palwarden_release_pointer import InvalidPointer, release_id  # noqa: E402
+from palwarden_release_rollback import RollbackError, preview_rollback, restore_pair, run_rollback  # noqa: E402
+from palwarden_supervised import Refused, Supervisor, seconds  # noqa: E402
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--preview", metavar="RELEASE", help="inspect the retained release and its pinned save")
+    modes.add_argument("--apply", metavar="RELEASE", help="replace the live world with the previewed pair")
+    parser.add_argument("--confirm", metavar="VALUE", help="confirmation printed by a fresh --preview")
+    parser.add_argument("--wait", type=lambda value: seconds(value, 0), default=300)
+    parser.add_argument("--startup-timeout", type=lambda value: seconds(value, 1), default=180)
+    args = parser.parse_args()
+    if (args.apply is None) != (args.confirm is None):
+        parser.error("--apply and --confirm must be provided together")
+    target = args.preview if args.preview is not None else args.apply
+    try:
+        release_id(f"releases/{target}")
+    except InvalidPointer:
+        parser.error("expected an exact retained release identifier (BUILD-SUFFIX)")
+    if (os.geteuid() != 0 or os.environ.get("PALWARDEN_CONTAINER") != "1"
+            or os.environ.get("PALWARDEN_MODE") != "embedded"):
+        print("palworld-rollback: requires root in the embedded Palwarden container", file=sys.stderr)
+        return 65
+    if lifecycle.ownership_from_env()[0] == "borrowed":
+        print("palworld-rollback: standalone command requires its own transaction", file=sys.stderr)
+        return 65
+
+    root = Path(os.environ.get("PALWORLD_INSTALL_DIR", "/opt/palworld/server")).absolute()
+    ops = Path(os.environ.get("PALWARDEN_OPS_FILE", "/etc/palworld/palwarden.env")).parent
+    backups = Path(os.environ.get("PALWARDEN_SAVE_BACKUP_DIR", "/opt/palworld/backups")).absolute()
+    sbin = Path(os.environ.get("PALWARDEN_SBIN_DIR", "/usr/local/sbin"))
+    supervisor = Supervisor(Path(os.environ.get("PALWARDEN_S6_SVC_DIR", "/run/service")) / "palworld-server")
+    journal = Journal(ops)
+    pins = BackupPins(ops, backups)
+    try:
+        fd = lifecycle.acquire(timeout=5)
+        try:
+            os.environ.update(lifecycle.ownership_env(fd))
+            if args.preview is not None:
+                pair = preview_rollback(root, journal, pins, target)
+                print(f"Active release: {pair['active']}\nTarget release: {pair['target']}\n"
+                      f"Pinned backup: {pair['archive']}\n"
+                      "Applying replaces the live world and discards newer progress from the active world. "
+                      "A fresh safety backup is retained.\n"
+                      f"Confirmation (valid for five minutes): {pair['confirmation']}")
+            else:
+                print(run_rollback(root, journal, pins, target, args.confirm, supervisor,
+                                   lambda archive, digest: restore_pair(root, sbin, archive, digest),
+                                   wait=args.wait, startup_timeout=args.startup_timeout))
+        finally:
+            os.environ.pop(lifecycle.FD_ENV, None)
+            lifecycle.release(fd)
+    except (OSError, lifecycle.LifecycleError, RollbackError, Refused) as exc:
+        print(f"palworld-rollback: {exc}", file=sys.stderr)
+        return 65
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

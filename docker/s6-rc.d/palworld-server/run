@@ -5,13 +5,14 @@
 #
 # Palworld dedicated server, supervised by s6 as the unprivileged `steam` user.
 #
-# We exec the game binary DIRECTLY (the work PalServer.sh does — copying
-# steamclient.so and chmod'ing the binary — is done once in the entrypoint
-# bootstrap). Supervising the binary directly means s6 can deliver the stop
-# signal to the actual process. The service's `down-signal` is SIGINT, which is
-# how Palworld saves its world on shutdown/restart.
-cd /opt/palworld/server || exit 1
-exec s6-setuidgid steam ./Pal/Binaries/Linux/PalServer-Linux-Shipping Pal \
-  -useperfthreads \
-  -NoAsyncLoadingThread \
-  -UseMultithreadForDS
+# The managed launcher verifies and then execs the game binary in-place.
+# s6 therefore delivers SIGINT to the actual game process so it can save.
+# A supervisor restart or direct service start must not bypass boot admission.
+if [[ "${PALWARDEN_BOOT_MAINTENANCE:-}" == 1 ]]; then
+  printf '%s\n' 'palwarden: game launch refused in read-only boot maintenance' >&2
+  exit 65
+fi
+python3 -m palwarden_release_journal || exit 65
+python3 -m palwarden_boot_maintenance allow-launch || exit 65
+install_root="${PALWORLD_INSTALL_DIR:-/opt/palworld/server}"
+exec python3 -m palwarden_release_launch "$install_root" --supervised

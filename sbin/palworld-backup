@@ -20,11 +20,21 @@ PALWORLD_GROUP="${PALWORLD_GROUP-palworld}"
 # elsewhere in this repo), so one override moves the writer and the lister together.
 BACKUP_DIR="${PALWARDEN_SAVE_BACKUP_DIR-/opt/palworld/backups}"
 SAVED_DIR="${PALWORLD_SAVED_DIR-${PALWORLD_INSTALL_DIR:-/opt/palworld/server}/Pal/Saved}"
+LIB_DIR="${PALWARDEN_LIB_DIR:-$(dirname "${BASH_SOURCE[0]}")/../lib}"
+[[ -f "$LIB_DIR/palwarden_backup_provenance.py" ]] || LIB_DIR=/usr/local/lib
+metadata_dir=""
+cleanup_metadata() {
+  if [[ -n "$metadata_dir" ]]; then
+    rm -f -- "$metadata_dir/palwarden-backup.json" "$metadata_dir/archive.partial" "$metadata_dir/writer.snapshot" || true
+    rmdir -- "$metadata_dir" || true
+  fi
+}
+trap cleanup_metadata EXIT
 
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 dest="${BACKUP_DIR}/palworld-save-${stamp}.tar.gz"
-# tar writes to a dot-prefixed `.partial` name and the archive is renamed into
-# place only after tar exits 0. Writing straight to the final name meant that any
+# tar writes to a private `.partial` file and links it into place only after
+# tar exits 0. Writing straight to the final name meant that any
 # tar that died mid-write — and one *will*: the container's backup-auto tick is
 # killed on container stop (timeout-kill 3000ms, and palwarden-run-periodic
 # installs no TERM trap by design), a full volume, an OOM — left a truncated
@@ -33,12 +43,9 @@ dest="${BACKUP_DIR}/palworld-save-${stamp}.tar.gz"
 # created for the whole interval (a silent backup outage), and the panel offers a
 # corrupt archive for restore.
 #
-# The `.partial` name is deliberately dot-prefixed: `valid_archive_name` matches
-# `palworld-save-<stamp>.tar.gz` and nothing else, so a leftover partial is
-# invisible to palworld-backups' listing, to retention, and to /api/backups. The
-# rename is within one directory, so it is atomic — the final name never exists
-# holding a partial archive.
-partial="${BACKUP_DIR}/.palworld-save-${stamp}.tar.gz.partial"
+# The temporary directory is inside the backup filesystem, so the hard link is
+# atomic and fails instead of replacing an existing same-timestamp archive.
+# A leftover private directory is not mistaken for a completed archive.
 palworld_notify start "backup started."
 # root-owned 0755, NOT handed to the service account: this script runs as root
 # (jobd's `backup` action, or a timer) and writes a path derived from the current
@@ -47,8 +54,17 @@ palworld_notify start "backup started."
 # chown below, follow it out of the tree. Only root writes backups; the web UI
 # only lists them, which 0755 allows. See sbin/palworld-config-snapshot's note.
 if install -d -m 0755 "$BACKUP_DIR" \
-  && tar -C "$SAVED_DIR" -czf "$partial" SaveGames Config 2>/dev/null \
-  && mv -f "$partial" "$dest"; then
+  && saved_abs=$(realpath -e -- "$SAVED_DIR") \
+  && backup_abs=$(realpath -e -- "$BACKUP_DIR") \
+  && metadata_dir=$(mktemp -d "${backup_abs}/.provenance.XXXXXXXX") \
+  && PYTHONPATH="$LIB_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m palwarden_backup_provenance \
+    "${PALWORLD_INSTALL_DIR:-/opt/palworld/server}" --saved "$saved_abs" \
+    --snapshot "$metadata_dir/writer.snapshot" > "$metadata_dir/palwarden-backup.json" \
+  && tar -czf "$metadata_dir/archive.partial" -C "$metadata_dir" palwarden-backup.json \
+    -C "$saved_abs" SaveGames Config 2>/dev/null \
+  && PYTHONPATH="$LIB_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 -m palwarden_backup_provenance \
+    "${PALWORLD_INSTALL_DIR:-/opt/palworld/server}" --saved "$saved_abs" --verify "$metadata_dir/writer.snapshot" \
+  && ln -T -- "$metadata_dir/archive.partial" "$dest"; then
   # Inside a root-owned directory nothing can substitute this name, so handing the
   # archive itself to the service account is safe — it lets the operator manage
   # and rotate backups without sudo. Never fatal: a backup owned by root still
@@ -64,7 +80,6 @@ else
   # Nothing half-written survives a failure: tar's own output is removed, and the
   # final name was never created, so `--if-due` still sees the real newest archive
   # and takes a backup at the next tick instead of standing down for an interval.
-  rm -f "$partial" 2>/dev/null || true
   palworld_notify error "backup failed with exit code ${rc}."
   exit "$rc"
 fi

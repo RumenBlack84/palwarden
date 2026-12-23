@@ -102,9 +102,13 @@ case = os.environ["CASE"]
 with open(os.environ["EVENTS"], "a") as stream:
     stream.write(json.dumps([name, *args]) + "\n")
 if name == "git":
+    if case == 'wrong-checkout':
+        print('2' * 40); sys.exit(0)
     print("aac591da1af65700671b45780ac2f4dc84380780"
           if case.startswith("bootstrap-") and case != "bootstrap-wrong-revision" else os.environ["GITHUB_SHA"])
 elif name == "python3":
+    if args[0] == ".github/scripts/release_receipt.py":
+        os.execv(sys.executable, [sys.executable, *args])
     if args[0] != ".github/scripts/ghcr_manifest.py":
         sys.exit(44)
     if case.startswith("bootstrap-"):
@@ -131,6 +135,8 @@ elif name == "python3":
             sys.exit(2)
     print(args[-1])
 elif name == "docker":
+    if args[0] == 'build' and case == 'build-fail':
+        sys.exit(1)
     if args[0] == "push":
         bot = "-discord-bot:" in args[-1]
         if case == ("push-bot-fail" if bot else "push-main-fail"):
@@ -148,7 +154,7 @@ elif name != "sleep":
 
 
 class PublishTests(unittest.TestCase):
-    def scenario(self, case, script=PUBLISH):
+    def scenario(self, case, script=PUBLISH, overrides=None):
         with tempfile.TemporaryDirectory(prefix="pw-publish-test-") as temp:
             path = Path(temp)
             for name in ("git", "python3", "docker", "sleep"):
@@ -158,10 +164,25 @@ class PublishTests(unittest.TestCase):
             log = path / "events"
             env = {"PATH": f"{temp}:{os.defpath}", "CASE": case, "EVENTS": str(log),
                    "GITHUB_REPOSITORY": "RumenBlack84/palwarden", "GITHUB_REF_NAME": f"v{TAG}",
-                   "GITHUB_SHA": "1" * 40}
+                   "GITHUB_SHA": "1" * 40, "GITHUB_EVENT_NAME": "push",
+                   "GITHUB_REF": f"refs/tags/v{TAG}", "GITHUB_RUN_ID": "123",
+                   "GITHUB_RUN_ATTEMPT": "2", "RELEASE_RECEIPT": str(path / "receipt.json")}
+            env.update(overrides or {})
             proc = subprocess.run(["bash", str(script)], cwd=ROOT, env=env, text=True,
                                   capture_output=True, timeout=15, check=False)
-            events = [json.loads(line) for line in log.read_text().splitlines()]
+            events = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            receipt = path / "receipt.json"
+            if script == PUBLISH:
+                if proc.returncode == 0:
+                    self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(json.loads(receipt.read_text()), {
+                        "schema": 1, "repository": "RumenBlack84/palwarden",
+                        "ref": f"refs/tags/v{TAG}", "commit": "1" * 40,
+                        "version": TAG, "run_id": "123", "run_attempt": "2",
+                        "main": {"package": "ghcr.io/rumenblack84/palwarden", "digest": DIGEST},
+                        "bot": {"package": f"ghcr.io/{PACKAGE}", "digest": OTHER}})
+                else:
+                    self.assertFalse(receipt.exists())
             return proc, events
 
     def test_both_readbacks_precede_promotion(self):
@@ -172,18 +193,15 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(len(builds), 2)
         self.assertEqual(len(pushes), 2)
         self.assertLess(max(builds), min(pushes))
-        promote = next(i for i, e in enumerate(events) if e[:2] == ["docker", "buildx"])
         promoted = [e[-2:] for e in events if e[:2] == ["docker", "buildx"]]
-        self.assertEqual(promoted, [[f"ghcr.io/{PACKAGE}:latest", f"ghcr.io/{PACKAGE}@{OTHER}"],
-                                    ["ghcr.io/rumenblack84/palwarden:latest",
-                                     "ghcr.io/rumenblack84/palwarden@" + DIGEST]])
-        self.assertEqual([e[2:] for e in events[max(pushes)+1:promote]],
+        self.assertEqual(promoted, [])
+        self.assertEqual([e[2:] for e in events[max(pushes)+1:] if e[1] == '.github/scripts/ghcr_manifest.py'],
                          [["rumenblack84/palwarden", TAG, DIGEST], [PACKAGE, TAG, OTHER]])
-        self.assertEqual(events[-1][2:], ["rumenblack84/palwarden", "latest", DIGEST])
         self.assertTrue(any("org.opencontainers.image.version=" + TAG in e for e in events))
 
     def test_failure_never_promotes(self):
-        for case, push_count in (("existing", 0), ("denied", 0), ("push-main-fail", 1),
+        for case, push_count in (("existing", 0), ("denied", 0), ("build-fail", 0),
+                                 ("wrong-checkout", 0), ("push-main-fail", 1),
                                  ("push-bot-fail", 2), ("readback-fail", 2)):
             with self.subTest(case=case):
                 proc, events = self.scenario(case)
@@ -191,16 +209,16 @@ class PublishTests(unittest.TestCase):
                 self.assertFalse(any(e[:2] == ["docker", "buildx"] for e in events))
                 self.assertEqual(sum(e[:2] == ["docker", "push"] for e in events), push_count)
 
-    def test_partial_promotion_requires_recovery(self):
-        for case, attempts in (("bot-promotion", 1), ("bot-readback", 1),
-                               ("main-promotion", 2), ("main-readback", 2)):
-            with self.subTest(case=case):
-                proc, events = self.scenario(case)
+    def test_invalid_context_rejected_before_build(self):
+        for override in ({"GITHUB_EVENT_NAME": "workflow_dispatch"},
+                         {"GITHUB_REPOSITORY": "fork/palwarden"},
+                         {"GITHUB_REF": "refs/heads/master"},
+                         {"GITHUB_REF_NAME": "v01.2.3"},
+                         {"GITHUB_RUN_ATTEMPT": "02"}):
+            with self.subTest(override=override):
+                proc, events = self.scenario("success", overrides=override)
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertEqual(sum(e[:2] == ["docker", "buildx"] for e in events), attempts)
-                self.assertIn("Do not rebuild or overwrite", proc.stderr)
-                self.assertIn(DIGEST, proc.stderr)
-                self.assertIn(OTHER, proc.stderr)
+                self.assertFalse(any(e[0] == "docker" for e in events))
 
     def test_bootstrap_only_changes_missing_bot_alias(self):
         cases = (("absent", 0, 1), ("current", 0, 0), ("conflict", 1, 0),

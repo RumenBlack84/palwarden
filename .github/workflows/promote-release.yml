@@ -1,0 +1,119 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+name: Promote verified release
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Successful numbered Release run ID
+        required: true
+        type: string
+      run_attempt:
+        description: Exact successful run attempt
+        required: true
+        type: string
+      artifact_id:
+        description: Immutable receipt artifact ID
+        required: true
+        type: string
+      target_tag:
+        description: Exact stable tag (vX.Y.Z)
+        required: true
+        type: string
+      main_digest:
+        description: Qualified main manifest digest (sha256)
+        required: true
+        type: string
+      bot_digest:
+        description: Qualified bot manifest digest (sha256)
+        required: true
+        type: string
+      prior_version:
+        description: Known predecessor version (X.Y.Z)
+        required: true
+        type: string
+      prior_main_digest:
+        description: Exact predecessor main manifest digest
+        required: true
+        type: string
+      prior_bot_digest:
+        description: Exact predecessor bot manifest digest
+        required: true
+        type: string
+      qualification:
+        description: 'Attest disposable pull qualification: tag main_digest bot_digest'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+concurrency:
+  group: palwarden-stable-release
+  cancel-in-progress: false
+
+env:
+  RUN_ID: ${{ inputs.run_id }}
+  RUN_ATTEMPT: ${{ inputs.run_attempt }}
+  ARTIFACT_ID: ${{ inputs.artifact_id }}
+  TARGET_TAG: ${{ inputs.target_tag }}
+  MAIN_DIGEST: ${{ inputs.main_digest }}
+  BOT_DIGEST: ${{ inputs.bot_digest }}
+  PRIOR_VERSION: ${{ inputs.prior_version }}
+  PRIOR_MAIN_DIGEST: ${{ inputs.prior_main_digest }}
+  PRIOR_BOT_DIGEST: ${{ inputs.prior_bot_digest }}
+  QUALIFICATION: ${{ inputs.qualification }}
+  REF_PROTECTED: ${{ github.ref_protected }}
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  preflight:
+    if: github.repository == 'RumenBlack84/palwarden' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify source, receipt, qualification and predecessor
+        run: python3 .github/scripts/promote_release.py preflight
+
+  aliases:
+    needs: preflight
+    if: github.repository == 'RumenBlack84/palwarden' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+        with:
+          version: v0.28.0
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Reverify provenance then promote bot before main by digest
+        run: python3 .github/scripts/promote_release.py publish
+
+  release:
+    needs: aliases
+    if: github.repository == 'RumenBlack84/palwarden' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reverify exact tag and complete pair before announcing
+        run: python3 .github/scripts/promote_release.py announce

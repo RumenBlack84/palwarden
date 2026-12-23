@@ -29,10 +29,66 @@ S6_USER_CONTENTS="/etc/s6-overlay/s6-rc.d/user/contents.d"
 
 log() { printf '[palwarden] %s\n' "$*"; }
 
+reset_service_selection() {
+  mkdir -p "$S6_USER_CONTENTS"
+  local svc
+  for svc in palworld-server config-webui fps-sample memory-watch daily-report \
+             update-check public-info-watch service-events jobd backup-auto \
+             palworld-knock idle-watch player-stats wake-api; do
+    rm -f "$S6_USER_CONTENTS/$svc"
+  done
+}
+enable_service() { : > "$S6_USER_CONTENTS/$1"; log "service enabled: $1"; }
+
+management_only() {
+  local mode="$1"
+  shift
+  if [[ "$mode" == 1 ]]; then
+    log "Managed game boot refused; starting recovery-only maintenance (game remains stopped)."
+  else
+    log "Managed game boot refused; starting diagnostic-only maintenance (no release or save changes)."
+  fi
+  python3 -m palwarden_boot_maintenance mark
+  mkdir -p /etc/palworld
+  palwarden-webui --init-credentials >/dev/null || exit 65
+  chown root:steam /etc/palworld/webui.env
+  chmod 0640 /etc/palworld/webui.env
+  install -d -o steam -g steam -m 0700 /var/lib/palworld/jobs
+  # Do not rotate or rewrite lifecycle evidence when the journal/installation
+  # needs inspection. A normal repair boot still rotates stale job receipts.
+  if [[ "$mode" == 1 ]]; then
+    if ! python3 -m palwarden_lifecycle init-runtime --json >/dev/null; then
+      log "Lifecycle state could not be initialized; restricting maintenance to diagnostics."
+      mode=diagnostic
+    fi
+  fi
+  export PALWARDEN_BOOT_MAINTENANCE="$mode"
+  reset_service_selection
+  enable_service config-webui
+  enable_service jobd
+  exec /init "$@"
+}
+
 case "$MODE" in
   embedded|external) ;;
   *) log "Unknown PALWARDEN_MODE='$MODE' (expected 'embedded' or 'external')." >&2; exit 64 ;;
 esac
+
+# Check before any bootstrap write or s6 marker change. Restarting the
+# container does not authorize it to touch an unfinished release switch.
+managed_boot=0
+unset PALWARDEN_BOOT_MAINTENANCE
+if [[ "$MODE" == "embedded" ]]; then
+  python3 -m palwarden_release_journal || management_only diagnostic "$@"
+  if [[ -L "$INSTALL_DIR/current" || -e "$INSTALL_DIR/current" ]]; then
+    python3 -m palwarden_lifecycle boot-check || management_only diagnostic "$@"
+    build_id="$(python3 -m palwarden_release_bootstrap "$INSTALL_DIR")" || management_only 1 "$@"
+    managed_boot=1
+    log "Verified managed Palworld build ${build_id}; skipping legacy in-place bootstrap."
+  else
+    python3 -m palwarden_lifecycle boot-check --allow-uninitialized || management_only diagnostic "$@"
+  fi
+fi
 
 # --- optional Discord wake (spec C3) -----------------------------------------
 # Disabled by default: nothing here runs, no daemon, no listener, no
@@ -227,93 +283,58 @@ log "ops config: $ops_seed_msg"
 # and the idle generation rotates so a wake admitted by the previous runtime
 # cannot execute after this boot. An active/unsafe maintenance marker survives
 # untouched and keeps inhibiting wake until acknowledged.
-# A fresh container boot is wanted-up: clear any stale wanted-down marker
-# (s6-svc creates none; WE maintain <svcdir>/down — see lifecycle-bash lib),
-# otherwise the first service_state() would read the old stop as still wanted.
-rm -f "/run/service/palworld-server/down" 2>/dev/null || true
 if ! lifecycle_init="$(python3 -m palwarden_lifecycle init-runtime --json 2>&1)"; then
   log "ERROR: lifecycle runtime initialization failed (fail closed — wake admission needs trustworthy state):" >&2
   log "  $lifecycle_init" >&2
+  if [[ "$MODE" == "embedded" ]]; then management_only diagnostic "$@"; fi
   exit 65
 fi
 log "lifecycle runtime initialized: $lifecycle_init"
+if [[ "$MODE" == "embedded" ]]; then
+  python3 -m palwarden_lifecycle boot-check || management_only diagnostic "$@"
+fi
+
+if [[ "$MODE" == "embedded" && "$managed_boot" == 0 ]]; then
+  steamcmd="${PALWORLD_STEAMCMD:-${STEAMCMDDIR:-/home/steam/steamcmd}/steamcmd.sh}"
+  bootstrap_args=("$INSTALL_DIR" --prepare --steamcmd "$steamcmd")
+  if [[ "${UPDATE_ON_START:-true}" == "true" ]]; then
+    # shellcheck source=lib/palwarden-steam-build-bash
+    source /usr/local/lib/palwarden-steam-build-bash
+    bootstrap_args+=(--allow-download)
+    if expected_build=$(palworld_public_build "$APP_ID" env HOME=/home/steam /command/s6-setuidgid steam "$steamcmd"); then
+      bootstrap_args+=(--expected "$expected_build")
+    else
+      log "Steam could not confirm a public target; only a verified local build can seed this boot."
+    fi
+  else
+    log "UPDATE_ON_START=false — migrating verified local files without downloading."
+  fi
+  build_id="$(python3 -m palwarden_release_bootstrap "${bootstrap_args[@]}")" || management_only diagnostic "$@"
+  log "Verified initial managed Palworld build ${build_id}."
+fi
+
+# A fresh, verified embedded boot is wanted-up. Never change the down marker
+# before the managed release and its persistent journal have been checked.
+if [[ "$MODE" == "embedded" ]]; then
+  python3 -m palwarden_boot_maintenance clear
+  rm -f "/run/service/palworld-server/down" 2>/dev/null || true
+fi
 
 # ---------------------------------------------------------------------------
 # Select which s6 services run this boot (idempotent across restarts).
 # ---------------------------------------------------------------------------
-mkdir -p "$S6_USER_CONTENTS"
-rm -f "$S6_USER_CONTENTS"/palworld-server \
-      "$S6_USER_CONTENTS"/config-webui \
-      "$S6_USER_CONTENTS"/fps-sample \
-      "$S6_USER_CONTENTS"/memory-watch \
-      "$S6_USER_CONTENTS"/daily-report \
-      "$S6_USER_CONTENTS"/update-check \
-      "$S6_USER_CONTENTS"/public-info-watch \
-      "$S6_USER_CONTENTS"/service-events \
-      "$S6_USER_CONTENTS"/jobd \
-      "$S6_USER_CONTENTS"/backup-auto \
-      "$S6_USER_CONTENTS"/palworld-knock \
-      "$S6_USER_CONTENTS"/idle-watch
-enable_service() { : > "$S6_USER_CONTENTS/$1"; log "service enabled: $1"; }
+reset_service_selection
 
 if [[ "$MODE" == "embedded" ]]; then
-  # --- bootstrap the server (as steam) ---
-  STEAMCMD="${STEAMCMDDIR:-/home/steam/steamcmd}/steamcmd.sh"
-  if [[ ! -f "$STEAMCMD" ]]; then
-    if command -v steamcmd >/dev/null 2>&1; then STEAMCMD="$(command -v steamcmd)"; else
-      log "steamcmd not found (looked for $STEAMCMD)." >&2; exit 1; fi
-  fi
-  # Mounted volumes often come up root-owned; make the mount points writable by
-  # steam (NON-recursive — cheap and safe even with the game installed) so
-  # SteamCMD installs into the volume instead of falling back to steam's home.
-  for d in "$INSTALL_DIR" "$INSTALL_DIR/Pal" "$INSTALL_DIR/Pal/Saved"; do
-    if [[ -d "$d" ]]; then chown steam:steam "$d" 2>/dev/null || true; fi
-  done
-  if [[ "${UPDATE_ON_START:-true}" == "true" ]]; then
-    log "Updating Palworld dedicated server (Steam app ${APP_ID})..."
-    # SteamCMD self-updates and restarts on first run, and that restart can drop
-    # the app context ("Missing configuration"). Retry so the second pass — on an
-    # already-updated SteamCMD — installs the game.
-    installed_build=""
-    for attempt in 1 2 3; do
-      if $AS_STEAM "$STEAMCMD" +force_install_dir "$INSTALL_DIR" +login anonymous \
-           +app_update "$APP_ID" validate +quit &&
-         installed_build=$($AS_STEAM python3 -m palwarden_steam_install "$INSTALL_DIR" --prepare-executables); then
-        break
-      fi
-      log "SteamCMD attempt ${attempt} did not leave a verified install."
-    done
-    if [[ -z "$installed_build" ]]; then
-      log "SteamCMD exhausted three attempts without a verified install; refusing to start Palworld." >&2
-      log "Inspect the SteamCMD errors and game volume; repair or restore a known-good installation before starting." >&2
-      exit 1
-    fi
-    log "Verified Palworld build ${installed_build}."
-  else
-    log "UPDATE_ON_START=false — skipping SteamCMD update."
-  fi
-  if [[ ! -x "$INSTALL_DIR/PalServer.sh" ]]; then
-    log "PalServer.sh missing under $INSTALL_DIR — is the game volume mounted/installed?" >&2
-    log "Set UPDATE_ON_START=true for the first run so SteamCMD can install it." >&2
-    exit 1
-  fi
+  defaults_dir="$INSTALL_DIR/current"
   CFG_DIR="$INSTALL_DIR/Pal/Saved/Config/LinuxServer"
   CFG="$CFG_DIR/PalWorldSettings.ini"
   $AS_STEAM install -d "$CFG_DIR"
-  if [[ ! -s "$CFG" && -f "$INSTALL_DIR/DefaultPalWorldSettings.ini" ]]; then
+  if [[ ! -s "$CFG" && -f "$defaults_dir/DefaultPalWorldSettings.ini" ]]; then
     log "Seeding PalWorldSettings.ini from DefaultPalWorldSettings.ini."
-    $AS_STEAM cp "$INSTALL_DIR/DefaultPalWorldSettings.ini" "$CFG"
+    $AS_STEAM cp "$defaults_dir/DefaultPalWorldSettings.ini" "$CFG"
   fi
 
-  # Replicate PalServer.sh's binary prep so we can supervise the game binary
-  # directly (clean SIGINT delivery): copy steamclient.so and mark it +x.
-  if [[ -f "$INSTALL_DIR/linux64/steamclient.so" ]]; then
-    $AS_STEAM install -Dm644 "$INSTALL_DIR/linux64/steamclient.so" \
-      "$INSTALL_DIR/Pal/Binaries/Linux/steamclient.so" 2>/dev/null || true
-  fi
-  if [[ "${UPDATE_ON_START:-true}" != "true" ]]; then
-    $AS_STEAM chmod +x "$INSTALL_DIR/Pal/Binaries/Linux/PalServer-Linux-Shipping" 2>/dev/null || true
-  fi
 
   # Apply env-driven settings to the server's PalWorldSettings.ini before it
   # starts: enables the REST API (so embedded telemetry works out of the box),

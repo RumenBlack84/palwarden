@@ -216,6 +216,22 @@ never the public Internet).
 
 ## Volumes
 
+> [!WARNING]
+> **Before upgrading an embedded install to managed releases**, stop the
+> old container cleanly and keep a matched, offline copy of gamefiles, saves,
+> backups, and ops. Keep the existing mounts attached for migration. Allow
+> space for the active and retained releases, a fresh staged download,
+> Steam cache and temporary files, saves, and backups.
+>
+> **Do not downgrade to a pre-managed image on the migrated mounts.** The
+> old launcher ignores the managed release pointer and journal and can open
+> the current world using stale legacy binaries. The old restore tools also
+> reject new archives containing provenance metadata. Use
+> [paired game and save rollback](../docs/tools.md#palworld-rollback) with
+> a compatible managed image. If returning to a pre-managed image is
+> necessary, verify recovery from the matched pre-upgrade snapshot in an
+> isolated instance first; preserve the migrated data separately.
+
 | Volume | Mounted at | Holds |
 |--------|-----------|-------|
 | `palworld-server` | `/opt/palworld/server` | Game install (embedded) |
@@ -245,8 +261,10 @@ why it is not inside `palwarden-state`: the image pre-creates it **root:steam
 by the root entrypoint/jobd — the steam web UI reads it through the group — and
 the knock cooldown and lifecycle marker stay root-only. Nothing chowns it at
 runtime. A `force-recreate` with this volume keeps everything the idle/knock
-browser panel saved (settings, token, cooldown); **deleting the volume resets
-them** to the compose seeds — that is the documented reset, not a rollback step.
+browser panel saved (settings, token, cooldown). A fresh installation seeds
+settings from Compose. **Do not delete the ops volume from an existing
+managed install**: doing so removes lifecycle evidence and blocks normal
+boot. It is not a reset or rollback mechanism for that installation.
 
 **`/opt/palworld` as a whole is *not* persisted** — only the paths named in
 the table above are. `/opt/palworld/restore-scratch` and `/opt/palworld/tools`

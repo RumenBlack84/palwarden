@@ -4,6 +4,16 @@
 # Run from the release checkout, after tests and after Docker logs in to GHCR.
 set -euo pipefail
 
+if [[ "${GITHUB_REPOSITORY-}" != RumenBlack84/palwarden ||
+      "${GITHUB_EVENT_NAME-}" != push ||
+      "${GITHUB_REF-}" != "refs/tags/${GITHUB_REF_NAME-}" ||
+      ! "${GITHUB_RUN_ID-}" =~ ^[1-9][0-9]*$ ||
+      ! "${GITHUB_RUN_ATTEMPT-}" =~ ^[1-9][0-9]*$ ]]; then
+  printf 'Refusing invalid numbered publication context.\n' >&2
+  exit 1
+fi
+receipt="${RELEASE_RECEIPT:-release-receipt.json}"
+[[ ! -e "$receipt" && ! -L "$receipt" ]] || { echo 'Receipt already exists; refusing reuse.' >&2; exit 1; }
 version="${GITHUB_REF_NAME#v}"
 revision="$(git rev-parse HEAD)"
 repo="${GITHUB_REPOSITORY,,}"
@@ -77,14 +87,7 @@ confirm_public "$bot_repo" "$version" "$bot_digest"
 
 printf 'Verified version %s: main=%s bot=%s\n' "$version" "$main_digest" "$bot_digest"
 
-# Promote by digest without rebuilding. GHCR aliases are not atomic; verify
-# the bot alias before moving the main channel, then check the final pair.
-if ! docker buildx imagetools create --prefer-index=false --tag "$bot_image:latest" "$bot_image@$bot_digest" ||
-   ! confirm_public "$bot_repo" latest "$bot_digest" ||
-   ! docker buildx imagetools create --prefer-index=false --tag "$main_image:latest" "$main_image@$main_digest" ||
-   ! confirm_public "$bot_repo" latest "$bot_digest" ||
-   ! confirm_public "$repo" latest "$main_digest"; then
-  printf 'Stable aliases may be out of sync. Inspect both latest tags, then complete only the missing or incorrect alias by digest: main=%s@%s bot=%s@%s. Do not rebuild or overwrite :%s.\n' \
-    "$main_image" "$main_digest" "$bot_image" "$bot_digest" "$version" >&2
-  exit 1
-fi
+# No stable aliases or release announcement here. Only this successful attempt
+# can emit its receipt, after both anonymous numbered digest readbacks.
+python3 .github/scripts/release_receipt.py "$receipt" "$revision" "$version" \
+  "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$main_digest" "$bot_digest"

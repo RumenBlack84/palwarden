@@ -22,8 +22,11 @@ BACKUP="$DIR/../../sbin/palworld-backup"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-# A minimal Saved tree: the tool tars exactly SaveGames and Config from it.
+# A minimal Saved tree and an installed build that is not yet world provenance.
 mkdir -p "$WORK/saved/SaveGames" "$WORK/saved/Config"
+mkdir -p "$WORK/game/steamapps"
+printf '"AppState" { "appid" "2394010" "StateFlags" "4" "buildid" "27406539" }\n' \
+  > "$WORK/game/steamapps/appmanifest_2394010.acf"
 printf 'save\n' > "$WORK/saved/SaveGames/level.sav"
 printf 'cfg\n' > "$WORK/saved/Config/PalWorldSettings.ini"
 
@@ -36,6 +39,7 @@ ALT_GROUP="$(id -Gn | tr ' ' '\n' | grep -vx "$MY_GROUP" | head -1)"
 
 backup() {  # backup <dest-root> [env...]
   env PALWARDEN_SAVE_BACKUP_DIR="$1" PALWORLD_SAVED_DIR="$WORK/saved" \
+      PALWORLD_INSTALL_DIR="$WORK/game" \
       "${@:2}" bash "$BACKUP"
 }
 
@@ -54,6 +58,52 @@ assert_eq "$(stat -c '%a' "$WORK/b1")" "755" "the backup dir is 0755"
 listing="$(tar -tzf "$out")"
 assert_contains "$listing" "SaveGames/level.sav" "the archive contains the saves"
 assert_contains "$listing" "Config/PalWorldSettings.ini" "and the config"
+assert_contains "$(tar -xOzf "$out" palwarden-backup.json 2>/dev/null)" '"source": "installed-only"' \
+  'records installed build without claiming it wrote the saves'
+assert_contains "$(tar -xOzf "$out" palwarden-backup.json 2>/dev/null)" '"build": "27406539"' \
+  'records the actual installed build'
+
+managed="$WORK/managed"
+managed_saved="$managed/Pal/Saved"
+mkdir -p "$managed/Pal"
+cp -a "$WORK/saved" "$managed_saved"
+cp -a "$WORK/game/steamapps" "$managed/steamapps"
+mkdir -m 0700 "$WORK/ops"
+PYTHONPATH="$DIR/../../lib" python3 - "$WORK/ops" "$managed_saved" <<'PY'
+import os
+import sys
+from palwarden_world_writer import WorldWriter
+
+writer = WorldWriter(*sys.argv[1:], owner_uid=os.geteuid())
+writer.possible('201-11112222', pid=123, started=1)
+assert writer.ready(pid=123, started=1)
+PY
+managed_backup() {
+  backup "$1" PALWARDEN_CONTAINER=1 PALWARDEN_MODE=embedded PALWORLD_INSTALL_DIR="$managed" \
+    PALWORLD_SAVED_DIR="$managed_saved" PALWARDEN_OPS_FILE="$WORK/ops/palwarden.env" \
+    PALWORLD_USER="$ME" PALWORLD_GROUP="$MY_GROUP" "${@:2}"
+}
+out="$(managed_backup "$WORK/writer-verified" 2>&1)"
+assert_eq "$?" "0" "a backup with a confirmed local world writer succeeds"
+assert_eq "$(tar -xOzf "$out" palwarden-backup.json)" \
+  '{"version": 1, "source": "last-known-world", "build": "201"}' \
+  'archive records the verified world writer, not the different installed build or private identity'
+
+mkdir "$WORK/tar-intercept"
+real_tar="$(command -v tar)"
+cat > "$WORK/tar-intercept/tar" <<'SH'
+#!/usr/bin/env bash
+set -eu
+"$TEST_REAL_TAR" "$@"
+rm -f -- "$TEST_WRITER_RECORD"
+SH
+chmod +x "$WORK/tar-intercept/tar"
+out="$(managed_backup "$WORK/writer-raced" PATH="$WORK/tar-intercept:$PATH" \
+  TEST_REAL_TAR="$real_tar" TEST_WRITER_RECORD="$WORK/ops/world-writer.json" 2>&1)"
+assert_ne "$?" "0" "a backup cannot publish a claim superseded during archive creation"
+assert_contains "$out" "world writer changed" "reports the reason for withholding the archive"
+assert_eq "$(find "$WORK/writer-raced" -mindepth 1 -maxdepth 1 -print)" "" \
+  "stale evidence leaves no published or partial archive"
 
 # --- the account name comes from the environment -----------------------------
 # The chown of the finished archive is the one place a name is still used. Ask for
@@ -103,8 +153,19 @@ assert_eq "$left" "0" "...and leaves no archive at the final name"
 # Nor a stray partial: it is invisible to the tool either way (the dot prefix fails
 # valid_archive_name), but leaking one per failed tick would fill the volume the
 # next real backup needs.
-left="$(find "$WORK/b4" -maxdepth 1 -name '.palworld-save-*' | wc -l | tr -d ' ')"
+left="$(find "$WORK/b4" -maxdepth 1 \( -name '.palworld-save-*' -o -name '.provenance.*' \) | wc -l | tr -d ' ')"
 assert_eq "$left" "0" "...and cleans up its own partial"
+
+# --- same-second backup publication must not replace an existing backup -----
+mkdir -p "$WORK/date-bin"
+printf '#!/bin/sh\nprintf "%%s\\n" 20261221T020355Z\n' > "$WORK/date-bin/date"
+chmod +x "$WORK/date-bin/date"
+out="$(backup "$WORK/collision" PATH="$WORK/date-bin:$PATH" 2>"$WORK/collision1")"
+assert_rc 0 test -s "$out"
+printf 'new world\n' > "$WORK/saved/SaveGames/level.sav"
+backup "$WORK/collision" PATH="$WORK/date-bin:$PATH" > /dev/null 2>"$WORK/collision2"
+assert_ne "$?" 0 'same timestamp cannot overwrite an existing archive'
+assert_eq "$(tar -xOzf "$out" SaveGames/level.sav)" 'save' 'original archive bytes stay intact'
 
 # --- no hardcoded account name survives in the source ------------------------
 # A deletion tripwire: the assertions above run unprivileged, where `install -d -o`
