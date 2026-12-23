@@ -607,6 +607,12 @@ co_err="$(docker compose -f "$COMPOSE" up -d 2>&1)" \
   || fail "5: fresh-volume recreate failed: $co_err"
 CC="$(docker compose -f "$COMPOSE" ps -q palwarden)"
 [ -n "$CC" ] && itest_track_container "$CC"
+# Compose returning from up -d only proves the container started. The
+# entrypoint seeds ops before enabling the game; wait for that boot witness.
+wait_svc "$CC" palworld-server up 60 || {
+  docker logs --tail 80 "$CC" >&2
+  fail '5: fresh fixture game did not start'; assert_report; exit 1
+}
 docker cp "$STUB" "$CC":/stub.py >/dev/null
 docker exec -d "$CC" env PALWORLD_STUB_PLAYERS=0 PALWORLD_STUB_CONTROL=1 python3 /stub.py >/dev/null 2>&1
 fresh="$(docker exec "$CC" cat /var/lib/palwarden-ops/palwarden.env)"

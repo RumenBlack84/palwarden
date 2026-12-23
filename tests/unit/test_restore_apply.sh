@@ -613,7 +613,10 @@ assert_contains "$out" "--restore only" "the --wait/--import clash names the rea
 # are fixtures; the archive, scratch, world replacement and safety tar are real.
 mkdir -p "$WORK/sv/palworld-server"
 touch "$WORK/sv/palworld-server/down"
-printf '%s\n' '#!/bin/sh' 'printf "%s\n" "${STUB_SV_STATE:-false false false -1}"' > "$STUBS/s6-svstat"
+cat > "$STUBS/s6-svstat" <<'STUB'
+#!/bin/sh
+printf '%s\n' "${STUB_SV_STATE:-false false false -1}"
+STUB
 printf '%s\n' '#!/bin/sh' 'exit 0' > "$STUBS/s6-svwait"
 chmod +x "$STUBS/s6-svstat" "$STUBS/s6-svwait"
 paired() {
