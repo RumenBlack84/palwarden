@@ -71,6 +71,8 @@ export WEBUI_PORT="$WEBUI_PORT"
 # not re-render the schedule" would pass for the wrong reason: there would be
 # nothing to render from.
 export BACKUP_RETENTION_DAYS=7
+# Keep the initial scheduled tick from racing the explicit backup below.
+export BACKUP_ENABLED=false
 
 # Server settings go through an env file, the documented mechanism (compose
 # forwards .env into the container so open-ended PALWORLD_CFG_* keys work).
@@ -130,6 +132,7 @@ dc_env=(env -i PATH="$PATH" HOME="$HOME"
   ADMIN_PASSWORD="$ADMIN_PASSWORD"
   PALWORLD_GAME_PORT="$PALWORLD_GAME_PORT"
   WEBUI_PORT="$WEBUI_PORT"
+  BACKUP_ENABLED="$BACKUP_ENABLED"
   BACKUP_RETENTION_DAYS="$BACKUP_RETENTION_DAYS")
 [ -n "${DOCKER_HOST:-}" ]    && dc_env+=("DOCKER_HOST=$DOCKER_HOST")
 [ -n "${DOCKER_CONTEXT:-}" ] && dc_env+=("DOCKER_CONTEXT=$DOCKER_CONTEXT")
@@ -286,10 +289,16 @@ assert_not_contains "$logs" "Traceback" "no traceback on the second boot"
 #
 # A REAL archive, written by the real tool as root, not a file dropped in with
 # `docker exec`: the ownership split is part of what has to survive.
-bk_out="$(docker exec --user root "$C" palworld-backup 2>&1 | tail -1)"
-bk_name="$(basename "$bk_out")"
-assert_contains "$bk_name" "palworld-save-" "an archive was created before the recreate ($bk_out)"
-bk_sum="$(docker exec "$C" sh -c "sha256sum < '/opt/palworld/backups/$bk_name'" | awk '{print $1}')"
+if ! bk_out="$(docker exec --user root "$C" palworld-backup 2>&1)"; then
+  fail "explicit backup failed before recreate: $bk_out"; assert_report; exit 1
+fi
+bk_path="$(printf '%s\n' "$bk_out" | tail -1)"
+if [[ ! "$bk_path" =~ ^/opt/palworld/backups/palworld-save-[0-9]{8}T[0-9]{6}Z\.tar\.gz$ ]]; then
+  fail "explicit backup returned no valid archive path: $bk_out"; assert_report; exit 1
+fi
+bk_name="${bk_path##*/}"
+pass "an archive was created before the recreate"
+bk_sum="$(docker exec "$C" sha256sum -- "$bk_path" | awk '{print $1}')"
 if [ "${#bk_sum}" -eq 64 ]; then pass; else fail "could not hash the archive before the recreate"; fi
 
 # --- the schedule the panel saved has to survive the same recreate -----------
@@ -346,7 +355,7 @@ dc up -d --force-recreate >/dev/null 2>&1 || fail "compose up --force-recreate f
 track_project_volumes
 wait_ready "$C" || fail "server did not come up after --force-recreate"
 assert_rc 0 docker exec "$C" test -f "/opt/palworld/backups/$bk_name"
-after_sum="$(docker exec "$C" sh -c "sha256sum < '/opt/palworld/backups/$bk_name' 2>/dev/null" | awk '{print $1}')"
+after_sum="$(docker exec "$C" sha256sum -- "$bk_path" | awk '{print $1}')"
 assert_eq "$after_sum" "$bk_sum" "the archive survived --force-recreate byte for byte"
 # The directory's ownership is the other half: palworld-backup writes into it as
 # root and palworld-restore refuses to work from a directory (or parent) any lesser
