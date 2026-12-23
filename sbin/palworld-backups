@@ -59,6 +59,7 @@ import stat
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 # Mirror how palworld-restore and palwarden-jobd locate their shared module:
@@ -69,6 +70,8 @@ from pathlib import Path
 sys.path.insert(0, "/usr/local/lib")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import palwarden_archive as archive  # noqa: E402
+from palwarden_backup_lock import BackupLockError, backup_collection_lock  # noqa: E402
+from palwarden_backup_pins import BackupPins, PinError  # noqa: E402
 
 # The same variable palworld-backup writes to, palworld-restore imports into, and
 # palwarden-webui lists for /api/backups (PALWORLD_BACKUP_DIR already means *config*
@@ -314,12 +317,20 @@ def list_archives() -> list[str]:
     return names
 
 
+def _protected_backups() -> set[str]:
+    configured = os.environ.get("PALWARDEN_OPS_FILE")
+    ops = Path(configured).parent if configured else Path("/var/lib/palwarden-ops")
+    if not configured and not os.path.lexists(ops):
+        # Standalone legacy builds have no ops volume and no release pairs.
+        return set()
+    return BackupPins(ops, BACKUP_DIR, owner_uid=os.geteuid()).protected_names()
+
+
 def delete_archive(name: str) -> Path:
     """Remove one archive by name. Raises ArchiveError on any refusal.
 
-    **No floor, on purpose** — see the module docstring. The operator passed three
-    confirmations, so this will happily leave the directory empty. The prune floor
-    lives in `prune_archives` and must not be copied here.
+    **No floor, on purpose** — an operator can remove the last unpinned backup.
+    Release-paired backups are protected even when deletion is requested.
 
     Every check is on the *entry*, never on what it points at, and the name is
     validated before the filesystem is touched at all. The backups directory is
@@ -340,6 +351,8 @@ def delete_archive(name: str) -> Path:
     if not archive.valid_archive_name(name):
         raise archive.ArchiveError(
             f"{name!r} is not a name palworld-backup could have written; refused")
+    if name in _protected_backups():
+        raise archive.ArchiveError("backup is pinned to a retained release; deletion refused")
     path = BACKUP_DIR / name
     # lstat-based, so it decides on the entry rather than following it.
     if path.is_symlink():
@@ -371,10 +384,8 @@ def prune_archives(retention_days: int, keep_min: int) -> list[str]:
     push out an older archive that is still inside the window. Count enters only as
     the `keep_min` floor.
 
-    Pre-restore safety archives share the naming pattern and this directory, so they
-    are pruned like any other archive. That is intended: they *are* ordinary
-    backups, and exempting them would grow the directory without bound with no rule
-    that ever removes them.
+    Pre-restore safety archives are pruned like other archives unless explicitly
+    pinned to a retained release. A pin is independent of age and of the floor.
 
     Two independent protections, and they are not the same protection twice:
 
@@ -392,6 +403,7 @@ def prune_archives(retention_days: int, keep_min: int) -> list[str]:
     own. It is what has to survive a bug in the clamp. Do not fold these parameters
     back into a `read_schedule()` call.
     """
+    protected = _protected_backups()
     now = time.time()
     names = list_archives()  # newest first, by name
     cutoff = now - retention_days * SECONDS_PER_DAY
@@ -402,6 +414,8 @@ def prune_archives(retention_days: int, keep_min: int) -> list[str]:
     # Oldest first, so that if the floor below stops the loop it is the *newest*
     # archives that are left standing.
     for name in reversed(candidates):
+        if name in protected:
+            continue
         if survivors <= 1:
             print(f"prune: {name} is the last remaining archive and retention never "
                   f"empties the backups directory, so it stays regardless of its age")
@@ -563,7 +577,10 @@ def main(argv: list[str] | None = None) -> int:
         others = ", ".join(flag for flag in chosen if flag != solo_given[0])
         ap.error(f"{solo_given[0]} cannot be combined with {others}")
 
+    lock = ExitStack()
     try:
+        if not args.show_schedule:
+            lock.enter_context(backup_collection_lock(nonblocking=args.if_due))
         if args.delete is not None:
             path = delete_archive(args.delete)
             print(f"deleted backup {path}")
@@ -621,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"prune: removed {len(deleted)} archive(s).")
         return rc
-    except archive.ArchiveError as exc:
+    except (archive.ArchiveError, BackupLockError, PinError) as exc:
         print(f"palworld-backups: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
@@ -629,6 +646,8 @@ def main(argv: list[str] | None = None) -> int:
         # traceback out of a root process.
         print(f"palworld-backups: {exc}", file=sys.stderr)
         return 1
+    finally:
+        lock.close()
 
 
 if __name__ == "__main__":

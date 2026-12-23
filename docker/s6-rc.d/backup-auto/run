@@ -33,9 +33,8 @@
 # delete is unlinking, and a restore renames the world tree out from under a tick's
 # tar.
 #
-# -n, unlike jobd's side: an overlapping tick exits immediately rather than
-# queueing up behind a slow save — the next tick is the retry. A panel action, which
-# an operator is waiting on, waits instead.
+# palworld-backups itself takes the shared lock. With --if-due it does not wait
+# behind a slow save; the next tick is the retry. Operator deletion waits.
 exec palwarden-run-periodic \
   "${BACKUP_TICK_SECONDS:-900}" backup-auto \
-  flock -n /run/palworld-backups.lock palworld-backups --if-due --prune
+  palworld-backups --if-due --prune

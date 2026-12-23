@@ -32,11 +32,8 @@ Acquisition order: the lifecycle lock is the OUTERMOST lock in this
 codebase.  A controller takes it before any other lock (backup.lock,
 restore.lock, or anything added later) and releases it last; code that
 already holds another lock must never reach for the lifecycle lock.
-palworld-restore is the one enrolled script that nests the other way
-around — it takes the lifecycle lock only after its pre-restore safety
-backup has completed (backup.lock already released), never while holding
-restore.lock — so no path ever holds an inner lock while blocking on
-this one, and no lock cycle exists.
+Restore takes the collection lock inside the lifecycle lifetime and releases
+it before startup. A backup-only job never acquires the lifecycle lock.
 
 CLI exit codes (sysexits): 64 usage, 65 data error, 66 no inherited
 descriptor, 73 not permitted (non-root), 75 lock busy / refused.
@@ -79,6 +76,7 @@ FD_ENV = "PALWARDEN_LIFECYCLE_LOCK_FD"
 # then unsets it so nested controllers (which inherit the lock descriptor)
 # stay plain borrowers that never close the outer transaction.
 TXN_ENV = "PALWARDEN_LIFECYCLE_TXN"
+LOCK_ONLY_ENV = "PALWARDEN_LIFECYCLE_LOCK_ONLY"
 LOCK_ENV = "PALWARDEN_LIFECYCLE_LOCK"
 STATE_ENV = "PALWARDEN_LIFECYCLE_STATE_DIR"
 # F1 decision (owner, 2026-10-21, option C): the LOCK lives on /run — a pure
@@ -125,6 +123,8 @@ verbs:
       instead of trusting the environment variable's mere presence.
   state [--json]
       Print the state/generation file as JSON.
+  boot-check [--allow-uninitialized]
+      Refuse non-idle or unreadable state before normal embedded bootstrap.
   init-runtime [--json]
       Runtime start-up: seed the state file if absent and rotate an idle
       generation so a wake admitted by the previous runtime cannot execute
@@ -418,6 +418,14 @@ def read_state():
     }
 
 
+def _sync_state_directory(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def _atomic_write_state(path, state):
     d = os.path.dirname(path) or "."
     fd = None
@@ -429,9 +437,13 @@ def _atomic_write_state(path, state):
             json.dump(state, f, indent=2, sort_keys=True)
             f.write("\n")
             f.flush()
-            os.fsync(f.fileno())
             os.fchmod(f.fileno(), 0o644)
+            os.fsync(f.fileno())
         os.replace(tmp, path)
+        tmp = None
+        # A synced file is not enough: persist its new directory entry before
+        # allowing an admitted transaction to touch the running game.
+        _sync_state_directory(d)
     except OSError as e:
         raise LifecycleError("cannot write state file: %s" % e)
     finally:
@@ -459,6 +471,9 @@ def ensure_state():
     p = _state_path()
     try:
         if not os.path.exists(p):
+            # The lifecycle directory itself may have just been created in
+            # the persistent ops mount. Persist its link before the first state.
+            _sync_state_directory(os.path.dirname(os.path.abspath(d)))
             _atomic_write_state(p, {
                 "generation": _new_generation(),
                 "status": "idle",
@@ -1025,9 +1040,14 @@ def start_if_down(fd, reason="explicit", config=None, service=None, fence=None):
 def _cmd_acquire(args):
     timeout = 5.0
     command = None
+    lock_only = False
     i = 0
     while i < len(args):
         a = args[i]
+        if a == "--lock-only":
+            lock_only = True
+            i += 1
+            continue
         if a == "--timeout":
             if i + 1 >= len(args):
                 sys.stderr.write("palwarden_lifecycle: --timeout needs a value\n")
@@ -1064,29 +1084,33 @@ def _cmd_acquire(args):
         return 0
     # Mandatory publication: failed replacement may leave an old readable idle
     # generation. Never run the controller unless wake inhibition is durable.
-    try:
-        begin_transaction()
-    except LifecycleError as e:
-        os.close(fd)
-        sys.stderr.write("palwarden_lifecycle: maintenance refused: cannot "
-                         "publish transaction state (%s); nothing executed\n" % e)
-        return EX_DATAERR
+    if not lock_only:
+        try:
+            begin_transaction()
+        except LifecycleError as e:
+            os.close(fd)
+            sys.stderr.write("palwarden_lifecycle: maintenance refused: cannot "
+                             "publish transaction state (%s); nothing executed\n" % e)
+            return EX_DATAERR
     # Re-exec bridge: replace ourselves so argv, exit code and signal
     # handling are the command's own.  The lock fd survives (CLOEXEC
     # cleared) and is released by the kernel when the command exits.
     env = dict(os.environ)
     env.update(ownership_env(fd))
-    env[TXN_ENV] = "1"  # the owner script's EXIT trap closes the transaction
+    env.pop(LOCK_ONLY_ENV, None)
+    env.pop(TXN_ENV, None)
+    env[LOCK_ONLY_ENV if lock_only else TXN_ENV] = "1"
     try:
         os.execvpe(command[0], [command[0]] + command[1:], env)
     except (OSError, ValueError) as e:
         # Nothing ever ran: no service change happened, so the transaction
         # can be closed as idle right here (the rotated generation still
         # kills any in-flight wake fence).  Loud, but no operator ack needed.
-        try:
-            write_state("idle")
-        except LifecycleError:
-            pass
+        if not lock_only:
+            try:
+                write_state("idle")
+            except LifecycleError:
+                pass
         sys.stderr.write("palwarden_lifecycle: cannot exec %r: %s\n" % (command[0], e))
         os.close(fd)
         return 72  # EX_NOENT
@@ -1239,6 +1263,30 @@ def _cmd_acknowledge(args):
     return acknowledge_maintenance(confirm=confirm)
 
 
+def _cmd_boot_check(args):
+    if args not in ([], ["--allow-uninitialized"]):
+        sys.stderr.write(USAGE)
+        return EX_USAGE
+    try:
+        try:
+            info = os.lstat(_state_path())
+        except FileNotFoundError:
+            if args:
+                return 0
+            raise LifecycleError("managed installation is missing lifecycle state") from None
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o022):
+            raise LifecycleError("lifecycle state file is not trusted")
+        state = read_state()
+        if (state["status"] != "idle" or not isinstance(state["generation"], str)
+                or not state["generation"]):
+            raise LifecycleError("lifecycle state is not idle; inspect maintenance before starting Palworld")
+    except (LifecycleError, OSError, UnicodeError) as exc:
+        sys.stderr.write("palwarden_lifecycle: %s\n" % exc)
+        return EX_DATAERR
+    return 0
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
@@ -1253,10 +1301,21 @@ def main(argv=None):
         return _cmd_borrowed(rest)
     if verb == "state":
         return _cmd_state(rest)
+    if verb == "boot-check":
+        return _cmd_boot_check(rest)
     if verb == "init-runtime":
         return _cmd_init_runtime(rest)
     if verb == "complete":
         return _cmd_complete(rest)
+    if verb == "begin-legacy-update" and not rest:
+        if ownership_from_env()[0] != "borrowed":
+            return EX_NODESC
+        try:
+            begin_transaction()
+        except LifecycleError as exc:
+            sys.stderr.write(f"palwarden_lifecycle: maintenance refused: {exc}\n")
+            return EX_DATAERR
+        return 0
     if verb == "acknowledge-maintenance":
         return _cmd_acknowledge(rest)
     sys.stderr.write(USAGE)

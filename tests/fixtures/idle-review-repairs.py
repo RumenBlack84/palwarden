@@ -43,6 +43,7 @@ class ReviewRepairs(unittest.TestCase):
             "PYTHONPATH": str(ROOT / "lib"),
             "PALWARDEN_LIFECYCLE_LOCK": str(self.work / "lock"),
             "PALWARDEN_LIFECYCLE_STATE_DIR": str(self.work / "state"),
+            "PALWARDEN_BACKUP_LOCK": str(self.work / "backup.lock"),
             "PALWORLD_KNOCK_COOLDOWN_FILE": str(self.work / "cooldown"),
             "PALWARDEN_PARSER_BIN": str(ROOT / "bin/palworld-config-parser"),
             "PALWARDEN_JOBS_DIR": str(self.work / "jobs"),
@@ -158,13 +159,14 @@ raise SystemExit(lc.main(['acquire', '--timeout', '0', '--', sys.executable,
              patch.object(mod, "_open_scratch_dir", side_effect=lambda: os.open(self.work, os.O_RDONLY)), \
              patch.object(mod, "_scratch_copy", return_value=None), \
              patch.object(mod, "_validate_scratch", return_value=({"members": 1, "bytes": 1}, None)), \
-             patch.object(mod, "_safety_backup", return_value="fixture-safety"), \
+             patch.object(mod, "_safety_backup", return_value="fixture-safety") as backup, \
              patch.object(mod, "_graceful_stop", side_effect=RuntimeError("stop reached")) as stop, \
              patch.object(mod, "_run") as run, \
              patch.object(lc, "_atomic_write_state", side_effect=lc.LifecycleError("write failed")), \
              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             with self.assertRaises((mod.archive.ArchiveError, RuntimeError)):
                 mod.restore_archive("fixture")
+        backup.assert_called_once_with()
         stop.assert_not_called()
         run.assert_not_called()
         self.assertEqual((saved / "world").read_text(), "original")

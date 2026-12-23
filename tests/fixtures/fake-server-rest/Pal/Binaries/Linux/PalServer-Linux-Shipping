@@ -16,6 +16,11 @@ def expected_auth():
     return "Basic " + base64.b64encode(f"admin:{match[1]}".encode()).decode()
 
 
+launch_log = os.environ.get("STUB_GAME_LAUNCH_LOG")
+if launch_log:
+    with open(launch_log, "a") as launched:
+        launched.write(f"pid={os.getpid()} release={Path.cwd().name}\n")
+
 AUTH = expected_auth()
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -36,6 +41,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return
         if self.path.startswith("/v1/api/info"):
             if Path(".fake-rest-unready").exists():
+                print(f"[game] REST 503 release={Path.cwd().name} pid={os.getpid()}", flush=True)
                 self.send_error(503)
             else:
                 self._ok({"version": "v1.0.0", "servername": "fake"})
@@ -72,6 +78,20 @@ threading.Thread(target=serve, daemon=True).start()
 
 def on_int(sig, frame):
     print("[game] SIGINT received: saving world...", flush=True)
+    # Hold an actual timed REST shutdown after durable update admission. The
+    # controller waits for this supervised process to exit, not a mocked stop.
+    gate = os.environ.get("STUB_GAME_STOP_GATE")
+    if gate and (Path(gate) / "armed").exists():
+        directory = Path(gate)
+        temporary = directory / "entered.tmp"
+        temporary.write_text(str(os.getpid()) + "\n")
+        temporary.replace(directory / "entered")
+        deadline = time.monotonic() + 60
+        while not (directory / "release").exists():
+            if time.monotonic() >= deadline:
+                print("[game] fixture stop gate expired", flush=True)
+                sys.exit(43)
+            time.sleep(.05)
     time.sleep(1)
     print("[game] world saved, exiting cleanly", flush=True)
     sys.exit(0)

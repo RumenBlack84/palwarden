@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+# shellcheck shell=bash
 # SPDX-FileCopyrightText: 2026 Brian Grant
 #
 # Shared lifecycle-lock enrollment for the bash lifecycle controllers
@@ -59,6 +60,33 @@ palworld_lifecycle_borrowed() {
         python3 -m palwarden_lifecycle borrowed >/dev/null 2>&1
 }
 
+palworld_lifecycle_defer_update() {
+    if [[ -n "${PALWARDEN_LIFECYCLE_LOCK_FD:-}" ]]; then
+        if ! palworld_lifecycle_borrowed; then
+            echo 'palworld-update: invalid inherited lifecycle descriptor' >&2
+            return 66
+        fi
+        return 0
+    fi
+    local libdir="${__palwarden_lc_dir:-${PALWARDEN_LIB_DIR:-/usr/local/lib}}"
+    exec env PYTHONPATH="${libdir}${PYTHONPATH:+:${PYTHONPATH}}" \
+        python3 -m palwarden_lifecycle acquire --lock-only \
+        --timeout "${PALWARDEN_LIFECYCLE_TIMEOUT:-600}" -- "$0" "$@"
+}
+
+_palworld_lifecycle_completion_trap() {
+    local lcpath="${__palwarden_lc_dir:-${PALWARDEN_LIB_DIR:-/usr/local/lib}}${PYTHONPATH:+:${PYTHONPATH}}"
+    # Bake in the library path now, but expand the status at exit.
+    # shellcheck disable=SC2064
+    trap "env PYTHONPATH=\"${lcpath}\" python3 -m palwarden_lifecycle complete \"\$?\" >/dev/null 2>&1 || true" EXIT
+}
+
+palworld_lifecycle_arm_legacy_update() {
+    local lcpath="${__palwarden_lc_dir:-${PALWARDEN_LIB_DIR:-/usr/local/lib}}${PYTHONPATH:+:${PYTHONPATH}}"
+    env PYTHONPATH="$lcpath" python3 -m palwarden_lifecycle begin-legacy-update || return
+    _palworld_lifecycle_completion_trap
+}
+
 palworld_lifecycle_maybe_acquire() {
     # Already borrowing: the transaction is locked for this process's whole
     # lifetime (fd inherited without CLOEXEC). Nothing to do — but only if
@@ -76,10 +104,7 @@ palworld_lifecycle_maybe_acquire() {
             # fail closed — wake stays fenced until acknowledge-maintenance.
             if [[ "${PALWARDEN_LIFECYCLE_TXN:-}" == "1" ]]; then
                 unset PALWARDEN_LIFECYCLE_TXN
-                local lcpath="${__palwarden_lc_dir:-${PALWARDEN_LIB_DIR:-/usr/local/lib}}${PYTHONPATH:+:${PYTHONPATH}}"
-                # Double-quoted so lcpath bakes in NOW (a `local` would be
-                # gone when the trap fires); \$? expands at exit time.
-                trap "env PYTHONPATH=\"${lcpath}\" python3 -m palwarden_lifecycle complete \"\$?\" >/dev/null 2>&1 || true" EXIT
+                _palworld_lifecycle_completion_trap
             fi
             return 0
         fi

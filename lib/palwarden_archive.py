@@ -27,17 +27,22 @@ kernel decide at the moment of use, and never re-open a name we have checked.
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import re
 import stat
 import tarfile
+import zlib
 
 # Exactly what palworld-backup writes: `palworld-save-<UTC stamp>.tar.gz`.
 ARCHIVE_RE = re.compile(r"^palworld-save-[0-9]{8}T[0-9]{6}Z\.tar\.gz$")
 
-# The only two trees a save archive may contain. Everything else — including a
-# member at the archive root — is not something we produced.
+# Save payload trees, plus a single optional non-payload metadata member.
 ALLOWED_TOPLEVEL = ("SaveGames", "Config")
+BACKUP_METADATA = "palwarden-backup.json"
+_METADATA_LIMIT = 4096
+_METADATA_PREFIX_LIMIT = 16 * 1024
+_BUILD = re.compile(r"[1-9][0-9]{0,19}")
 
 
 def env_int(name: str, default: int) -> int:
@@ -190,12 +195,75 @@ def _check_member(member: tarfile.TarInfo) -> None:
     # `..sav` is fine, `SaveGames/../../etc` is not.
     if ".." in name.split("/"):
         raise ArchiveError(f"archive member escapes the destination: {name!r}")
+    if name == BACKUP_METADATA:
+        if (member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or member.sparse is not None
+                or not 0 < member.size <= _METADATA_LIMIT):
+            raise ArchiveError("backup provenance must be a bounded regular file")
+        return
     if name.lstrip("/").split("/")[0] not in ALLOWED_TOPLEVEL:
         raise ArchiveError(f"archive member is outside {ALLOWED_TOPLEVEL}: {name!r}")
 
 
+def _unique_metadata_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ArchiveError("duplicate backup provenance field")
+        result[key] = value
+    return result
+
+
+def _read_metadata(tf, member):
+    with tf.extractfile(member) as stream:
+        content = stream.read(_METADATA_LIMIT + 1)
+    return _parse_metadata(content)
+
+
+def _parse_metadata(content):
+    try:
+        data = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_metadata_fields)
+    except (ValueError, RecursionError) as exc:
+        raise ArchiveError("invalid backup provenance JSON") from exc
+    if not isinstance(data, dict) or set(data) != {"version", "source", "build"}:
+        raise ArchiveError("invalid backup provenance fields")
+    if type(data["version"]) is not int or data["version"] != 1:
+        raise ArchiveError("unsupported backup provenance version")
+    source, build = data["source"], data["build"]
+    if source == "unknown" and build is None:
+        return data
+    if source not in ("last-known-world", "installed-only") or not isinstance(build, str) or not _BUILD.fullmatch(build):
+        raise ArchiveError("invalid backup provenance build or source")
+    return data
+
+
+def peek_backup_provenance(path) -> dict | None:
+    """Read only a leading, plain metadata member for display, not validation.
+
+    Bound compressed input and decompressed output separately. Decode exactly
+    one raw tar header, so listing never follows PAX/GNU extension headers or
+    walks the payload of legacy archives. Restore still validates the full archive.
+    """
+    header_size = tarfile.BLOCKSIZE
+    try:
+        with os.fdopen(open_archive_fd(path), "rb") as stream:
+            compressed = stream.read(_METADATA_PREFIX_LIMIT)
+        prefix = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(
+            compressed, header_size + _METADATA_LIMIT,
+        )
+        member = tarfile.TarInfo.frombuf(prefix[:header_size], "utf-8", "surrogateescape")
+        if member.name != BACKUP_METADATA:
+            return None
+        _check_member(member)
+        content = prefix[header_size:header_size + member.size]
+        if len(content) != member.size:
+            return None
+        return _parse_metadata(content)
+    except (ArchiveError, OSError, tarfile.HeaderError, zlib.error):
+        return None
+
+
 def validate_archive_fileobj(fh, label, *, max_members: int, max_bytes: int) -> dict:
-    """Check every member readable from `fh`, returning {"members", "bytes"}.
+    """Check every member, returning counts and optional claimed provenance.
 
     Raises ArchiveError naming the offending member, with `label` (a path or
     anything else identifying the archive to a human) folded into the message.
@@ -211,6 +279,7 @@ def validate_archive_fileobj(fh, label, *, max_members: int, max_bytes: int) -> 
     """
     members = 0
     total = 0
+    provenance = None
     try:
         with tarfile.open(fileobj=fh, mode="r:gz") as tf:
             # Stream the headers rather than getmembers(): on a bomb we want to
@@ -229,21 +298,25 @@ def validate_archive_fileobj(fh, label, *, max_members: int, max_bytes: int) -> 
                     raise ArchiveError(
                         f"archive expands to more than {max_bytes} bytes; "
                         f"refused: {label}")
+                if member.name == BACKUP_METADATA:
+                    if provenance is not None:
+                        raise ArchiveError("duplicate backup provenance member")
+                    provenance = _read_metadata(tf, member)
     except ArchiveError:
         raise
     except (tarfile.TarError, OSError, EOFError) as exc:
         # A truncated upload, a corrupt gzip stream or a read error is a clean
         # refusal, not a traceback out of the root worker.
         raise ArchiveError(f"unreadable archive {label}: {exc}") from exc
-    return {"members": members, "bytes": total}
+    return {"members": members, "bytes": total, "provenance": provenance}
 
 
 def validate_archive(path, max_members=MAX_MEMBERS,
                      max_bytes=MAX_UNCOMPRESSED_BYTES) -> dict:
-    """Check every member of `path`, returning {"members", "bytes"}.
+    """Check every member of `path`, returning counts and optional provenance.
 
-    Raises ArchiveError naming the offending member. Reads nothing but headers,
-    and writes nothing at all, so it is safe to call on an upload before
+    Raises ArchiveError naming the offending member. Reads headers and bounded
+    provenance, and writes nothing, so it is safe to call on an upload before
     deciding whether to keep it.
 
     A thin wrapper: it is `open_archive_fd` (the part that refuses a symlink or
@@ -304,7 +377,9 @@ def extract_archive(path, dest_dir, max_members=MAX_MEMBERS,
         fh.seek(0)
         try:
             with tarfile.open(fileobj=fh, mode="r:gz") as tf:
-                tf.extractall(dest_dir, filter="data")
+                tf.extractall(dest_dir,
+                              members=(member for member in tf if member.name != BACKUP_METADATA),
+                              filter="data")
         except (tarfile.TarError, OSError, EOFError) as exc:
             raise ArchiveError(f"failed to extract {path}: {exc}") from exc
     return info

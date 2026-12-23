@@ -81,6 +81,8 @@ Compares the local Steam buildid against the public branch before doing anything
   not configured, the command reports process-up with readiness unverified.
 - `--check`: exit 0 for current build metadata, exit 10 if an update is
   available; never touches the game and does not verify the installed payload.
+- `--public-build`: prints only Steam's public build ID. It does not require a
+  valid installed manifest or acquire the lifecycle lock.
 - `--no-validate`: omit SteamCMD's optional content validation pass, not
   Palwarden's post-install checks. `--startup-timeout` defaults to 180 seconds.
 - `--notify-no-update`: also post a Discord message when already current.
@@ -88,12 +90,93 @@ Compares the local Steam buildid against the public branch before doing anything
 Records an update-detected marker and marks completion only after the checks
 applicable to that operation pass. See [update recovery](palworld-service-runbook.md#11-updates-and-persistent-volumes).
 
+### `palworld-reinstall`
+
+Run `palworld-reinstall` as root inside an embedded container with a managed
+release. It stages and verifies a fresh copy of Steam's public build, even if
+that is the build already selected. It does not repair binaries in place or
+replace the save mount. A public build older than the selected release is
+refused; use paired rollback rather than open the live saves on the older build.
+
+In the dashboard, open **Game recovery → Preview reinstall**, check the exact
+Steam build, then choose **Apply reinstall**. If Steam changes the build after
+preview, request a fresh preview; Palwarden does not switch to an unconfirmed
+build. Closing the page stops polling, not the worker job.
+
+If a managed release cannot boot but the release journal is clear, the
+container can enter **boot maintenance** with the game stopped. Refresh
+**Game recovery** to check the release and original save mount. Only recovery
+status and confirmed reinstall are available in this mode; backups can still
+be downloaded. After a successful reinstall, restart the container to let it
+verify the new release and boot normally. Do not restart to clear a pending
+transaction or work around an unverified save mount.
+
+If the journal is pending or unreadable, or initial installation fails,
+**diagnostic-only maintenance** exposes recovery status and existing backup
+downloads but does not enable reinstall, rollback, or start the game. Preserve
+the ops, gamefiles, and save volumes and inspect the container logs. Do not
+delete the journal to make the container start; it may describe an interrupted
+world replacement.
+
+From a root shell **inside that container**, run
+`python3 -m palwarden_release_reconcile --inspect`. If it reports
+`target_verified`, `python3 -m palwarden_release_reconcile --accept TRANSACTION_ID`
+can finalize that exact, already-published binary release. This does not switch
+the release pointer, change saves, clear an unsafe lifecycle state, or start
+the game. A paired transaction, an unpublished target, or an unverified target
+stays fenced for operator review.
+
+### `palworld-rollback`
+
+**Game rollback is not an image downgrade.** Do not start a pre-managed
+Palwarden image against a migrated installation. Its launcher does not use
+the managed release pointer or journal and may open the current world with
+stale binaries from the legacy root. Its restore tooling also rejects the
+new backup archives that contain provenance metadata. Use paired rollback
+from a compatible managed image. To return to a pre-managed image, restore
+a matched, offline pre-upgrade snapshot of gamefiles, saves, backups, and
+ops as a set on a disposable instance first. Keep the current mounts and
+archives intact; switching images alone does not undo on-disk changes.
+
+- `palworld-rollback --preview RELEASE` shows the active release, the retained
+  target release, and its pinned world archive. It does not stop the game or
+  change the world. `RELEASE` is the exact `BUILD-SUFFIX` directory name under
+  `/opt/palworld/server/releases`, not just the Steam build number.
+- `palworld-rollback --apply RELEASE --confirm VALUE` applies the pair shown
+  in preview. Use the confirmation printed by preview within five minutes.
+  If another maintenance operation changes the selection, preview again.
+
+In the dashboard, open **Game recovery → Refresh release status** and select a
+retained pair, or enter a known release ID. Discovery checks the selected
+release and finds candidates without reading whole backups. **Preview rollback**
+verifies the archive contents before enabling Apply. A pending release journal
+or non-idle lifecycle blocks both recovery actions until reconciled.
+
+Run these commands as root **inside an embedded Palwarden container**. Apply
+replaces the live world and its configuration with the pinned backup, retaining
+a fresh safety archive of the displaced world. A sleeping server stays asleep;
+a running server is stopped and started on the restored pair. If authenticated
+REST readiness cannot be confirmed, Palwarden attempts to stop it and reports
+the failure. Do not start manually while a release transaction is pending.
+
+If a previously rolled-back release is later replaced again, rollback to that
+release uses the new pre-switch backup, not the original one. The previous
+backup stays protected from automatic retention and direct deletion. If the
+new pairing cannot be verified, Palwarden refuses rollback rather than falling
+back to an older save silently.
+
 ### `palworld-backup`
 `/usr/local/sbin/palworld-backup`
 
 Tars `Pal/Saved/{SaveGames,Config}` to
 `/opt/palworld/backups/palworld-save-<UTC>.tar.gz`, prints the path, and notifies
 success/failure with the archive size.
+
+New archives include build provenance. **Reported world build** means Palwarden
+observed authenticated readiness for the local managed game process that opened
+this world. Without that evidence, it reports the installed build at backup time
+or unknown. The archive's claim is informational: importing or restoring it
+does not establish local writer provenance or guarantee compatibility.
 
 ### `palworld-backups`
 `/usr/local/sbin/palworld-backups {--delete ARCHIVE | --prune | --if-due | --show-schedule}`
@@ -134,7 +217,7 @@ The image uses `/var/lib/palworld/backup.env` on the state volume so schedule
 changes survive recreation. See the [Docker guide](../docker/README.md).
 
 ### `palworld-restore`
-`/usr/local/sbin/palworld-restore {--import ARCHIVE | --restore ARCHIVE [--wait S] [--startup-timeout S]}`
+`/usr/local/sbin/palworld-restore {--import ARCHIVE | --preview-restore ARCHIVE | --restore ARCHIVE [--wait S] [--startup-timeout S] [--acknowledge-downgrade PREVIEW_BINDING]}`
 
 Turns a world-save archive back into a world. Runs as **root** (normally via
 `palwarden-jobd`'s `backup_import` / `backup_restore` actions). Import is
@@ -154,6 +237,20 @@ or `Config/` — see [`palwarden_archive`](#libraries).
   web server refuses a body over 2 GiB, and root refuses to promote a staged file
   over 8 GiB. Neither is the decompression-bomb cap, which
   [`palwarden_archive`](#libraries) applies to the *uncompressed* size.
+- `--preview-restore ARCHIVE`: validate a private copy and report the archive's
+  build provenance and the installed target build as JSON. No server or save
+  changes are made. If `status` is `downgrade`, the archive reports a newer
+  last-known world writer; older binaries may not read that save correctly.
+  Prefer selecting the appropriate game release. To proceed knowingly via the
+  CLI, pass that preview's `acknowledgment` as `--acknowledge-downgrade` alongside
+  `--restore ARCHIVE`. The acknowledgment is single-use, expires after five
+  minutes, and is consumed before the backup or stop. Run a fresh preview after
+  an attempted restore, or if the archive, target, or lifecycle generation changed.
+  Installed-only or unknown provenance does not establish
+  save compatibility; even equal build numbers are not a compatibility guarantee.
+  The WebUI's Backups page runs this preview first and shows both build values
+  before offering Restore. A known downgrade uses a separate **Accept downgrade
+  risk and restore** label; cancelling does not submit a restore.
 - `--restore ARCHIVE`: replace the live world with the archive's contents.
   In order, stopping at the first failure: copy the archive into a root-only
   scratch dir (`PALWARDEN_RESTORE_SCRATCH`, default
@@ -572,15 +669,16 @@ rewrites its config from memory on exit). `engine_save_apply_restart` uses
 *irreversible* actions, and deleting the archive that would have recovered the
 world is the least reversible thing here.
 
-The four backup-family actions (`backup`, `backup_import`, `backup_restore`,
-`backup_delete`) additionally take **`/run/palworld-backups.lock`** — the same lock
-the `backup-auto` s6 service holds. The jobd lock alone only makes the
-*worker* single, which says nothing about the timer. This side **waits** for the
-lock (`PALWARDEN_BACKUP_LOCK_WAIT`, default 1800s, then the job fails saying so)
-while the tick takes it with `-n` and skips: a missed tick is recovered by the next
-one, an action the operator is watching must not be dropped. If the lock file
-cannot be opened at all the action still runs, unserialised, with a warning on the
-service log — a lock must never be the thing that stops backups.
+The backup-family actions share **`/run/palworld-backups.lock`** with the
+`backup-auto` tick. Jobd takes it for `backup`, `backup_import`, and
+`backup_restore`; `palworld-backups` takes it directly for removal and the
+scheduled tick, so `backup_delete` does not acquire it a second time in jobd.
+Operator removal waits up to `PALWARDEN_BACKUP_LOCK_WAIT` (default 1800s) and
+refuses if the lock is unavailable. The scheduled tick does not wait behind
+another operation. Prune and explicit deletion both preserve backups pinned to
+a retained release and refuse removal if the configured pin store cannot be
+trusted. The other legacy jobd backup actions retain their existing warning and
+fallback when jobd cannot open the lock file.
 
 The `jobd` s6 service runs it as root (see
 [`../docker/README.md`](../docker/README.md)).

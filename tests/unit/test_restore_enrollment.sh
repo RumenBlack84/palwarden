@@ -8,11 +8,9 @@
 # Spec:  docs/superpowers/specs/2026-10-18-idle-shutdown-knock-wake.md  §4.1
 # Plan:  docs/superpowers/plans/2026-10-18-idle-shutdown-knock-wake.md (Task 3)
 #
-# Restore is the enrolled script with the unusual ordering: it takes the
-# lifecycle lock only AFTER its safety backup (palworld-backup holds and
-# releases its own lock first — restore must never invert that order), and it
-# then holds the lifecycle lock across stop -> swap -> start so no other
-# lifecycle controller can interleave with a half-applied world.
+# Restore takes lifecycle before the backup collection lock. Lifecycle is
+# held across stop -> swap -> start, but the collection is unlocked before
+# startup. Neither lock may be held by a competing operation at admission.
 #
 # Proven with real processes and real flock:
 #   A. During a restore, a concurrent acquirer is busy (75) both inside the
@@ -22,8 +20,9 @@
 #      (validated through the module's own `borrowed` verb, not just an env
 #      string), so they reuse the transaction instead of deadlocking on it.
 #   C. With the lifecycle lock held by someone else, restore aborts with a
-#      named refusal after the safety backup and BEFORE touching the server
-#      or the world.
+#      named refusal before the safety backup or any service/world changes.
+#   D. A held backup collection lock also refuses without touching the game
+#      or world and without leaving lifecycle ownership behind.
 #
 # Fixture shape mirrors tests/unit/test_restore_apply.sh (stub sbin, scratch,
 # backups dir); only the lock behaviour is exercised here.
@@ -129,6 +128,8 @@ env_args() {
     "PALWORLD_GROUP=$OWNER_GROUP" \
     "PALWARDEN_RESTORE_POLL_SECONDS=1" \
     "PALWARDEN_LIFECYCLE_LOCK=$LOCK" \
+    "PALWARDEN_BACKUP_LOCK=$WORK/backup.lock" \
+    "PALWARDEN_BACKUP_LOCK_WAIT=0" \
     "PALWARDEN_LIFECYCLE_TIMEOUT=1" \
     "STUB_LOG_DIR=$LOGD" \
     "STUB_BK=$BK" \
@@ -202,9 +203,11 @@ run --restore "$NAME" --startup-timeout 10 >"$WORK/a.out" 2>&1 &
 rp=$!
 if ! wait_for "$WORK/sr"; then fail "restore never reached the stop"; fi
 assert_rc 75 probe_free "concurrent acquire is busy while restore holds the lock across the stop"
+assert_rc 1 flock -n "$WORK/backup.lock" true "backup collection is fenced during the restore stop"
 : > "$WORK/sg"
 if ! wait_for "$WORK/sar"; then fail "restore never reached the start"; fi
 assert_rc 75 probe_free "concurrent acquire is busy while restore holds the lock across the start"
+assert_rc 0 flock -n "$WORK/backup.lock" true "collection lock is released before restore startup"
 : > "$WORK/sag"
 wait "$rp"; rc=$?
 assert_eq "$rc" 0 "restore completed"
@@ -233,8 +236,19 @@ assert_contains "$out" "nothing was stopped and the world was left untouched" \
 assert_file_not_contains "$LOGD/stop.log" "ARGS" "no stop was attempted"
 assert_file_not_contains "$LOGD/systemctl.log" "start" "no start was attempted"
 assert_file_contains "$SAVED/SaveGames/old.sav" "PREVIOUS" "live world untouched"
-# The safety backup legitimately ran BEFORE the refusal (documented ordering:
-# backup's own lock is taken and released first; lifecycle comes after).
-assert_file_contains "$LOGD/backup.log" "ARGS" "safety backup ran before the refusal"
+assert_file_not_contains "$LOGD/backup.log" "ARGS" "busy lifecycle refuses before a safety backup"
+
+# Holding the collection lock must not permit an admitted restore to stop or
+# swap the game. It must release lifecycle ownership on this bounded refusal.
+reset_all; populate_world; stage
+exec {backup_fd}> "$WORK/backup.lock"
+flock -n "$backup_fd" || exit 1
+out="$(run --restore "$NAME" 2>&1)"; rc=$?
+exec {backup_fd}>&-
+assert_ne "$rc" 0 "held collection lock refuses restore"
+assert_contains "$out" "backup lock" "collection refusal is diagnosed"
+assert_file_not_contains "$LOGD/stop.log" "ARGS" "busy collection never stops the game"
+assert_file_contains "$SAVED/SaveGames/old.sav" "PREVIOUS" "busy collection leaves the world intact"
+assert_rc 0 probe_free "collection refusal releases lifecycle ownership"
 
 assert_report

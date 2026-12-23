@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Brian Grant
+# shellcheck shell=bash
+# Shared Steam public-build discovery for embedded bootstrap and updates.
+palworld_public_build() {
+  local app_id="$1" build
+  shift
+  # Consume the entire response so pipefail cannot turn a valid result into a
+  # producer SIGPIPE. Require a single positive ID from the public branch.
+  build=$(timeout -k 5s 90s "$@" +login anonymous +app_info_update 1 \
+    +app_info_print "$app_id" +quit 2>/dev/null | awk '
+      /^[[:space:]]*"branches"[[:space:]]*$/ {branches=1}
+      branches && /^[[:space:]]*"public"[[:space:]]*$/ {public=1}
+      public && $1 == "\"buildid\"" {gsub(/"/, "", $2); print $2; public=0}
+      public && /^[[:space:]]*}[[:space:]]*$/ {public=0}
+    ') || return 1
+  [[ "$build" =~ ^[1-9][0-9]{0,19}$ ]] || return 1
+  printf '%s\n' "$build"
+}

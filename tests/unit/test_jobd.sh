@@ -33,7 +33,14 @@ stub_tools() {
               palworld-restore palworld-backups; do
     cat > "$WORK/bin/$tool" <<EOF
 #!/usr/bin/env bash
+if [[ "\$(basename "\$0")" == palworld-restore && "\${STUB_RESTORE_PROBE_BACKUP_LOCK:-}" == 1 ]]; then
+  flock -n "\$PALWARDEN_BACKUP_LOCK" true || exit 91
+fi
 echo "\$(basename "\$0") \$*" >> "$WORK/argv.log"
+if [[ "\$(basename "\$0")" == palworld-restore && "\${1:-}" == --preview-restore ]]; then
+  printf '%s\n' "\$STUB_RESTORE_PREVIEW"
+  exit 0
+fi
 echo "ran \$(basename "\$0")"
 EOF
     chmod +x "$WORK/bin/$tool"
@@ -71,12 +78,13 @@ jobd() {
   PALWARDEN_SBIN_DIR="$WORK/bin" PALWORLD_ENGINE_ENV="${ENGINE_ENV_OVERRIDE:-$WORK/etc/engine.env}" \
   PALWORLD_BACKUP_DIR="$WORK/backups" PALWARDEN_JOBD_LOCK="$WORK/jobd.lock" \
   PALWARDEN_UPLOAD_DIR="$WORK/uploads" PALWARDEN_SAVE_BACKUP_DIR="$WORK/savebackups" \
+  PALWARDEN_BACKUP_LOCK="$WORK/backup.lock" \
   PALWORLD_BACKUP_SCHEDULE="${SCHEDULE_OVERRIDE:-$WORK/etc/backup.env}" \
   PALWARDEN_PARSER_BIN="$DIR/../../bin/palworld-config-parser" \
   PALWORLD_CONFIG_FILE="${CONFIG_FILE_OVERRIDE:-$WORK/PalWorldSettings.ini}" \
   PALWARDEN_OPS_FILE="${OPS_FILE_OVERRIDE:-$WORK/ops.env}" \
   PALWORLD_GROUP="$(id -gn)" \
-  PALWARDEN_LIFECYCLE_STATE_DIR="$WORK/lifecycle-state" \
+  PALWARDEN_LIFECYCLE_STATE_DIR="${LIFECYCLE_STATE_OVERRIDE:-$WORK/lifecycle-state}" \
   PALWARDEN_LIFECYCLE_LOCK="$WORK/lifecycle.lock" \
   PALWORLD_SETTINGS_OVERRIDES="$WORK/etc/settings-overrides.env" \
     python3 "$JOBD" "$@"
@@ -273,6 +281,26 @@ j.update_job(sys.argv[1], state='running')" "$id"
 jobd --reap >/dev/null 2>&1
 assert_eq "$(state_of "$id")" "failed" "orphaned running job marked failed"
 assert_contains "$(output_of "$id")" "did not finish" "explains the orphaning"
+
+# A running queue record alone does not prove an updater reached cutover.
+reap_state="$WORK/update-orphan-lifecycle"
+for phase in idle active unsafe; do
+  PALWARDEN_LIFECYCLE_STATE_DIR="$reap_state" PYTHONPATH="$LIB" python3 -c '
+import sys, palwarden_lifecycle as lc
+lc.ensure_state()
+lc.write_state(sys.argv[1], operation=None if sys.argv[1] == "idle" else "update",
+               rotate=True, force=True)' "$phase" || exit 1
+  before_reap="$(PALWARDEN_LIFECYCLE_STATE_DIR="$reap_state" PYTHONPATH="$LIB" python3 -m palwarden_lifecycle state --json)"
+  id="$(enqueue update_apply '{"confirm":true}')"
+  PALWARDEN_JOBS_DIR="$WORK/jobs" PYTHONPATH="$LIB" python3 -c '
+import sys, palwarden_jobs as j
+j.update_job(sys.argv[1], state="running")' "$id" || exit 1
+  LIFECYCLE_STATE_OVERRIDE="$reap_state" jobd --reap >/dev/null 2>&1
+  assert_eq "$?" 0 "orphaned update is reaped over $phase lifecycle state"
+  assert_eq "$(state_of "$id")" failed "orphaned update gets a terminal failed job record ($phase)"
+  after_reap="$(PALWARDEN_LIFECYCLE_STATE_DIR="$reap_state" PYTHONPATH="$LIB" python3 -m palwarden_lifecycle state --json)"
+  assert_eq "$after_reap" "$before_reap" "reaper preserves the updater's exact $phase lifecycle record"
+done
 
 # --- a job file whose id disagrees with its filename must not wedge the queue ---
 # The demonstrated wedge: claim_next raised KeyError on such a file, and poll_once
@@ -585,6 +613,9 @@ SAMPLES = {
     "dry_run": True,
     "settings": {"NET_SERVER_MAX_TICK_RATE": "60"},
     "backup": "Engine.ini.20260710T182037Z",
+    "acknowledgment": "a" * 64,
+    "preview": "b" * 32,
+    "release": "99-abcd0123",
     "staged": archive_name,
     "reason": "operator wake",
     "wake_fence_version": 2,
@@ -606,6 +637,7 @@ OVERRIDES = {
                                           "BACKUP_RETENTION_DAYS": 14,
                                           "BACKUP_KEEP_MIN": 3}},
     "backup_restore": {"backup": archive_name},
+    "backup_restore_preview": {"backup": archive_name},
     "backup_delete": {"backup": archive_name},
     # Fourth `settings` schema: the five palwarden_ops keys (spec §7.2).
     "palwarden_config_save": {"settings": {"IDLE_TIMEOUT": "30"}},
@@ -750,6 +782,35 @@ id="$(enqueue backup_import '{"staged": "../../etc/passwd"}')"
 jobd --once >/dev/null 2>&1
 assert_contains "$(output_of "$id")" "staged must be a bare file name" "the separator refusal says what is wrong"
 
+# --- Restore compatibility preview and downgrade acknowledgment ------------
+ack="$(printf 'a%.0s' {1..64})"
+: > "$WORK/argv.log"
+id="$(enqueue backup_restore_preview "{\"backup\": \"$ARCHIVE\"}")"
+STUB_RESTORE_PREVIEW="{\"archive\":\"$ARCHIVE\",\"source\":\"last-known-world\",\"world_build\":\"100\",\"target_build\":\"99\",\"target_release\":\"99-abcd0123\",\"status\":\"downgrade\",\"acknowledgment\":\"$ack\"}" \
+  jobd --once >/dev/null 2>&1
+assert_eq "$(state_of "$id")" "succeeded" "read-only restore preview is accepted"
+assert_eq "$(cat "$WORK/argv.log")" "palworld-restore --preview-restore $ARCHIVE" "preview calls only the fixed read-only command"
+assert_eq "$(PALWARDEN_JOBS_DIR="$WORK/jobs" PYTHONPATH="$LIB" python3 -c '
+import sys, palwarden_jobs as jobs
+p = jobs.read_job(sys.argv[1]).get("restore_preview", {})
+print(p.get("world_build"), p.get("target_build"), sep=">")' "$id")" "100>99" "worker publishes a typed compatibility result"
+: > "$WORK/argv.log"
+id="$(enqueue backup_restore "{\"backup\": \"$ARCHIVE\", \"confirm\": true, \"acknowledgment\": \"$ack\"}")"
+jobd --once >/dev/null 2>&1
+assert_eq "$(state_of "$id")" "succeeded" "confirmed restore accepts a well-shaped acknowledgment"
+assert_eq "$(cat "$WORK/argv.log")" "palworld-restore --restore $ARCHIVE --acknowledge-downgrade $ack" "worker forwards the exact acknowledgment to the CLI"
+: > "$WORK/argv.log"
+id="$(enqueue backup_restore_preview "{\"backup\": \"$ARCHIVE\"}")"
+STUB_RESTORE_PREVIEW='not a restore result' jobd --once >/dev/null 2>&1
+assert_eq "$(state_of "$id")" "failed" "malformed preview never reports success"
+assert_contains "$(output_of "$id")" "No restore was performed" "preview failure reports a fixed diagnostic"
+assert_eq "$(cat "$WORK/argv.log")" "palworld-restore --preview-restore $ARCHIVE" "preview failure never dispatches a restore"
+: > "$WORK/argv.log"
+id="$(enqueue backup_restore "{\"backup\": \"$ARCHIVE\", \"confirm\": true, \"acknowledgment\": \"short\"}")"
+jobd --once >/dev/null 2>&1
+assert_eq "$(state_of "$id")" "failed" "bad acknowledgment fails validation"
+assert_eq "$(cat "$WORK/argv.log")" "" "bad acknowledgment dispatches no command"
+
 # --- backup_restore: confirm-gated, exact argv, --wait only when asked -----
 : > "$WORK/argv.log"
 id="$(enqueue backup_restore "{\"backup\": \"$ARCHIVE\"}")"
@@ -760,8 +821,8 @@ assert_eq "$(wc -c < "$WORK/argv.log" | tr -d ' ')" "0" "unconfirmed restore nev
 
 : > "$WORK/argv.log"
 id="$(enqueue backup_restore "{\"backup\": \"$ARCHIVE\", \"confirm\": true}")"
-jobd --once >/dev/null 2>&1
-assert_eq "$(state_of "$id")" "succeeded" "backup_restore succeeds"
+STUB_RESTORE_PROBE_BACKUP_LOCK=1 jobd --once >/dev/null 2>&1
+assert_eq "$(state_of "$id")" "succeeded" "backup_restore child can acquire the collection lock itself"
 assert_eq "$(cat "$WORK/argv.log")" "palworld-restore --restore $ARCHIVE" "backup_restore argv exact, with no --wait"
 
 : > "$WORK/argv.log"
@@ -1672,7 +1733,7 @@ wait "$HOLDER2_PID" 2>/dev/null || true
 # inject OSError at the execution boundary, then prove a separate
 # competitor can acquire the lock again and the marker recorded unsafe.
 cat > "$WORK/r7_driver.py" <<'PY'
-import importlib.machinery, importlib.util, sys
+import importlib.machinery, importlib.util, select, subprocess, sys
 loader = importlib.machinery.SourceFileLoader("jobd_under_test", sys.argv[1])
 spec = importlib.util.spec_from_loader(loader.name, loader)
 mod = importlib.util.module_from_spec(spec)
@@ -1750,6 +1811,40 @@ mod._mark_state = real_mark
 results.append(("completion BaseException still releases lock",
                 raised and lock_free()))
 
+# Drive the real poll_once fallback after claim/dispatch, while a fixture
+# updater continues holding the real lock after the worker-side exception.
+fresh()
+before = lc.read_state()
+job = jobs.create_job("update_apply", {"confirm": True})
+holder = subprocess.Popen([sys.executable, "-c", """
+import sys, palwarden_lifecycle as lc
+fd = lc.acquire(timeout=0)
+print('locked', flush=True)
+sys.stdin.read()
+lc.release(fd)
+"""], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+try:
+    assert select.select([holder.stdout], [], [], 5)[0]
+    assert holder.stdout.readline().strip() == "locked"
+    update_id = job["id"]
+    def claim_fixture():
+        return jobs.update_job(update_id, state="running")
+    mod.jobs.claim_next = claim_fixture
+    mod.run_job = boom
+    mod.poll_once()
+    results.append(("update poll exception fails queued job without rewriting the locked lifecycle",
+                    jobs.read_job(update_id)["state"] == "failed"
+                    and lc.read_state() == before and holder.poll() is None and not lock_free()))
+finally:
+    holder.communicate(timeout=5)
+
+fresh()
+job = new_job()
+update_id = job["id"]
+mod.poll_once()
+results.append(("jobd-owned restart poll exception still records unsafe",
+                jobs.read_job(update_id)["state"] == "failed" and lc.read_state()["status"] == "unsafe"))
+
 fails = [n for n, ok in results if not ok]
 for n, ok in results:
     print(("PASS " if ok else "FAIL ") + n)
@@ -1769,6 +1864,6 @@ r7_out="$(PALWARDEN_JOBS_DIR="$WORK/jobs" PYTHONPATH="$LIB" \
 assert_contains "$r7_out" "PASS" \
   "R7: execution exception propagates, records unsafe, and releases the lock"
 assert_not_contains "$r7_out" "FAIL" \
-  "R7: all three lock-release scenarios pass (output: $r7_out)"
+  "R7: lock-release and poll-exception ownership scenarios pass (output: $r7_out)"
 
 assert_report

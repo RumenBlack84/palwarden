@@ -279,6 +279,26 @@ assert_eq "$(post_json '{"action":"mark","params":{"text":"ok"},"confirm":true}'
 # the API uses the worker's own validators, so a forged rollback name dies here
 assert_eq "$(post_json '{"action":"engine_rollback","params":{"backup":"../../etc/shadow","confirm":true}}')" \
   "400" "forged rollback source rejected at the API"
+assert_eq "$(post_json '{"action":"rollback_preview","params":{"release":"../200-01234567"}}')" \
+  "400" "release rollback rejects a path in place of an exact release ID"
+assert_eq "$(post_json '{"action":"rollback_apply","params":{"confirm":true,"release":"200-01234567"}}')" \
+  "400" "apply cannot take a raw release in place of a server preview"
+assert_eq "$(post_json '{"action":"rollback_apply","params":{"confirm":true,"preview":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"}}')" \
+  "400" "preview selector rejects a trailing newline"
+assert_eq "$(post_json '{"action":"rollback_apply","params":{"preview":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}')" \
+  "400" "a preview selector alone cannot authorize apply"
+assert_eq "$(post_json '{"action":"rollback_preview","params":{"release":"200-01234567"}}')" \
+  "202" "the authenticated API queues a typed rollback preview"
+assert_eq "$(post_json '{"action":"reinstall_preview","params":{"build":"200"}}')" \
+  "400" "reinstall cannot supply a build in place of server-side Steam metadata"
+assert_eq "$(post_json '{"action":"reinstall_apply","params":{"preview":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}')" \
+  "400" "reinstall requires explicit apply confirmation"
+assert_eq "$(post_json '{"action":"reinstall_preview"}')" \
+  "202" "the authenticated API queues a reinstall preview without a client-selected build"
+assert_eq "$(post_json '{"action":"recovery_status","params":{"path":"/opt/palworld"}}')" \
+  "400" "the recovery status job accepts no path override"
+assert_eq "$(post_json '{"action":"recovery_status"}')" \
+  "202" "the authenticated API queues a read-only release status job"
 # settings values may be str/int/float but never bool (contract settled with the worker)
 assert_eq "$(post_json '{"action":"engine_save","params":{"settings":{"NET_SERVER_MAX_TICK_RATE":true}}}')" \
   "400" "a boolean setting value is rejected"
@@ -320,6 +340,8 @@ assert_eq "$(post_json '{"action":"graceful_restart","params":{"wait":30}}')" "4
   "disruptive action needs confirm"
 assert_eq "$(post_json '{"action":"graceful_restart","params":{"wait":30,"message":"maintenance","confirm":true}}')" \
   "202" "confirmed disruptive action accepted"
+assert_eq "$(post_json '{"action":"rollback_apply","params":{"confirm":true,"preview":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}')" \
+  "409" "a validly typed rollback apply respects a queued disruptive job"
 # every recognised key round-trips into the job file, and nothing else does: the
 # queued params are exactly what the worker's validator normalised.
 RESTART_ID="$(python3 -c '

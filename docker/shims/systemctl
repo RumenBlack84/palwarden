@@ -82,6 +82,10 @@ svcdir="$S6_SVC_DIR/$svc"
 SERVER_PROCESS="${PALWARDEN_SERVER_PROCESS:-PalServer-Linux-Shipping}"
 svstat_works() { s6-svstat "$svcdir" >/dev/null 2>&1; }
 is_server_svc() { [[ "$svc" == "palworld-server" ]]; }
+is_managed_server() {
+  local current="${PALWORLD_INSTALL_DIR:-/opt/palworld/server}/current"
+  is_server_svc && [[ -L "$current" || -e "$current" ]]
+}
 
 svc_up() {
   if svstat_works; then
@@ -136,12 +140,16 @@ case "$cmd" in
       if [[ $value -eq 1 ]]; then echo "$out"; else echo "${prop}=${out}"; fi
     done
     exit 0 ;;
-  start)   palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1; if is_server_svc; then palworld_wanted_down_clear; fi; s6-svc -u "$svcdir" 2>/dev/null; exit $? ;;
+  start)   palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1
+           if is_managed_server; then palworld_supervised ensure-up --timeout=45; exit $?; fi
+           if is_server_svc; then palworld_wanted_down_clear; fi; s6-svc -u "$svcdir" 2>/dev/null; exit $? ;;
   # The `down` marker is OURS to maintain (s6-svc -d creates no file; see
   # lib/palwarden-lifecycle-bash): mark before the stop so a reader can never
   # observe "down without marker" for a wanted-down service.
   stop)    palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1; if is_server_svc; then palworld_wanted_down_mark || exit 1; fi; s6-svc -wD -d "$svcdir" 2>/dev/null; exit $? ;;
-  restart) palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1; if is_server_svc; then palworld_wanted_down_clear; fi; s6-svc -r "$svcdir" 2>/dev/null; exit $? ;;
+  restart) palworld_lifecycle_maybe_acquire "${full_args[@]}" || exit 1
+           if is_managed_server; then palworld_supervised restart; exit $?; fi
+           if is_server_svc; then palworld_wanted_down_clear; fi; s6-svc -r "$svcdir" 2>/dev/null; exit $? ;;
   daemon-reload|enable|disable) exit 0 ;;
   list-timers) echo "container: timers run as s6 services (palwarden-run-periodic/-daily)"; exit 0 ;;
   cat) echo "# container: ${svc_raw:-service} is managed by s6, not systemd"; exit 0 ;;

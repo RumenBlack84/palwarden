@@ -31,7 +31,8 @@ browser dashboard and tools to keep your world running.
 
 **Palwarden 1.x is stable and Docker-only.** See the
 [latest stable release](https://github.com/RumenBlack84/palwarden/releases/latest)
-for release notes.
+for release notes. Maintainers: see [numbered publication and stable promotion](docs/release-promotion.md)
+for the separate digest-bound qualification and promotion gates.
 
 ## Choose how to use Palwarden
 

@@ -46,8 +46,15 @@ done
 # Scratch server trees for the scenarios that let the tooling *rewrite* the
 # world (the restore loop renames Pal/Saved aside and extracts a new one), and
 # for every scenario whose entrypoint writes applied config into the mount.
+installed_fixture() { # <source> <destination> -> private verified-local payload
+  local dst="$2"
+  itest_copy_fixture "$1" "$dst" || return 1
+  mkdir -p "$dst/steamapps" || return 1
+  printf '"AppState"\n{\n\t"appid" "2394010"\n\t"StateFlags" "4"\n\t"buildid" "100"\n}\n' \
+    > "$dst/steamapps/appmanifest_2394010.acf"
+}
 fake_copy() { # <tag> -> private writable copy of the committed fixture
-  itest_copy_fixture "$FAKE_SRC" "$SCRATCH/fake-$1" || return 1
+  installed_fixture "$FAKE_SRC" "$SCRATCH/fake-$1" || return 1
   printf '%s\n' "$SCRATCH/fake-$1"
 }
 
@@ -201,7 +208,7 @@ assert_not_contains "$svcA" "public-info-watch" "F: public-info-watch off by def
 # checkout (on a fresh clone Pal/Saved does not exist at all — it is gitignored
 # apart from the one tracked save).
 GWORK="$SCRATCH/gwork"; mkdir -p "$GWORK"
-itest_copy_fixture "$FAKE_SRC" "$GWORK/server" || fail "G: fixture copy failed"
+installed_fixture "$FAKE_SRC" "$GWORK/server" || { fail "G: fixture copy failed"; assert_report; exit 1; }
 run_c "$G" -e PALWARDEN_MODE=embedded -e UPDATE_ON_START=false -e ADMIN_PASSWORD=x \
   -v "$GWORK/server":/opt/palworld/server "$IMG"
 wait_up "$G" palworld-server || fail "G: server did not come up"
@@ -449,7 +456,7 @@ assert_contains "$bk_api" "palworld-save-" "K: /api/backups is no longer permane
 # would leave the restore permanently "unverifiable" and hide the confirmed-startup
 # branch entirely.
 LWORK="$SCRATCH/lwork"; mkdir -p "$LWORK"
-itest_copy_fixture "$FAKE_REST_SRC" "$LWORK/server" || fail "L: fixture copy failed"
+installed_fixture "$FAKE_REST_SRC" "$LWORK/server" || { fail "L: fixture copy failed"; assert_report; exit 1; }
 # BACKUP_ENABLED=false so the scheduled tick (scenario M's subject) cannot slip an
 # extra archive into the directory between "delete the only archive" and "check it
 # is gone". The panel's own actions are all explicit here.
@@ -622,7 +629,7 @@ assert_eq "$(docker exec "$L" curl -s -o /dev/null -w '%{http_code}' \
 # from /etc/palworld/backup.env — which is why the service stays enabled even with
 # backups switched off.
 MWORK="$SCRATCH/mwork"; mkdir -p "$MWORK"
-itest_copy_fixture "$FAKE_SRC" "$MWORK/server" || fail "M: fixture copy failed"
+installed_fixture "$FAKE_SRC" "$MWORK/server" || { fail "M: fixture copy failed"; assert_report; exit 1; }
 run_c "$M" -e PALWARDEN_MODE=embedded -e UPDATE_ON_START=false -e ADMIN_PASSWORD=x \
   -e BACKUP_ENABLED=false -e BACKUP_INTERVAL_HOURS=1 -e BACKUP_TICK_SECONDS=2 \
   -v "$MWORK/server":/opt/palworld/server "$IMG"
@@ -687,7 +694,7 @@ assert_eq "$(docker exec "$M" sh -c 'ls -1 /opt/palworld/backups | wc -l')" "0" 
 # covered. Verified to fail with EBUSY when the swap is reverted to renaming the
 # directory.
 NWORK="$SCRATCH/nwork"; mkdir -p "$NWORK"
-itest_copy_fixture "$FAKE_REST_SRC" "$NWORK/server" || fail "N: fixture copy failed"
+installed_fixture "$FAKE_REST_SRC" "$NWORK/server" || { fail "N: fixture copy failed"; assert_report; exit 1; }
 # The mount source is its own directory on the host, which is what makes Pal/Saved
 # a separate *mount* inside the container. Note "mount", not "filesystem": both
 # bind mounts come off the same host filesystem and report the same st_dev, and

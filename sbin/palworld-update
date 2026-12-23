@@ -21,6 +21,8 @@ if [[ -z "$_pw_lc_helper" ]]; then
   fi
 fi
 source "$_pw_lc_helper/palwarden-lifecycle-bash"
+# shellcheck source=lib/palwarden-steam-build-bash
+source "$_pw_lc_helper/palwarden-steam-build-bash"
 _pw_original_args=("$@")
 
 APP_ID=2394010
@@ -33,21 +35,29 @@ WAIT_SECONDS=300
 STARTUP_TIMEOUT=180
 NOTICE_MESSAGE="Palworld server update detected: saving and stopping in 5 minutes."
 CHECK_ONLY=0
+PUBLIC_ONLY=0
+REINSTALL=0
 NOTIFY_NO_UPDATE=0
 VALIDATE=1
 
 usage() {
   cat >&2 <<EOF
-Usage: $0 [--check] [--wait seconds] [--message text] [--notify-no-update] [--no-validate] [--startup-timeout seconds]
+Usage: $0 [--check | --public-build | --reinstall] [--wait seconds] [--message text] [--notify-no-update] [--no-validate] [--startup-timeout seconds]
 
 Checks Steam public branch buildid before stopping the server. If no update is
 available, exits 0 without touching palworld.service.
+--reinstall stages a clean copy of the public build even when it is already
+selected. It requires a managed embedded installation and always validates.
+--public-build prints the public Steam build ID only; it does not inspect or
+modify the local installation.
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --check) CHECK_ONLY=1; shift ;;
+    --public-build) PUBLIC_ONLY=1; shift ;;
+    --reinstall) REINSTALL=1; shift ;;
     --wait|-w) WAIT_SECONDS="$2"; shift 2 ;;
     --message|-m) NOTICE_MESSAGE="$2"; shift 2 ;;
     --startup-timeout) [[ $# -ge 2 ]] || { usage; exit 64; }; STARTUP_TIMEOUT="$2"; shift 2 ;;
@@ -58,6 +68,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$PUBLIC_ONLY" -eq 1 && "${#_pw_original_args[@]}" -ne 1 ]]; then
+  echo '--public-build cannot be combined with other arguments.' >&2
+  exit 64
+fi
+
 if [[ ! "$STARTUP_TIMEOUT" =~ ^[0-9]{1,3}$ ]] || (( 10#$STARTUP_TIMEOUT < 1 || 10#$STARTUP_TIMEOUT > 900 )); then
   echo "--startup-timeout must be 1–900 seconds" >&2
   exit 64
@@ -65,8 +80,38 @@ fi
 
 # A check fetches metadata only: informational exit 10 (or a failed fetch)
 # must not record unsafe maintenance. Keep original argv for the re-exec bridge.
-if [[ "$CHECK_ONLY" -eq 0 ]]; then
+own_update=0
+if [[ "$CHECK_ONLY" -eq 0 && "$PUBLIC_ONLY" -eq 0 && "$REINSTALL" -eq 0 ]]; then
+  palworld_lifecycle_defer_update "${_pw_original_args[@]}"
+  if [[ "${PALWARDEN_LIFECYCLE_LOCK_ONLY:-}" == 1 ]]; then
+    own_update=1
+  fi
+  unset PALWARDEN_LIFECYCLE_LOCK_ONLY
+fi
+managed=0
+if [[ -L "$INSTALL_DIR/current" || -e "$INSTALL_DIR/current" ]]; then
+  managed=1
+fi
+if [[ "$REINSTALL" -eq 1 ]]; then
+  if [[ "$CHECK_ONLY" -eq 1 || "$VALIDATE" -eq 0 ]]; then
+    echo '--reinstall cannot be combined with --check or --no-validate.' >&2
+    exit 64
+  fi
+  if [[ "$managed" -eq 0 || "${PALWARDEN_MODE:-embedded}" != embedded ]]; then
+    echo 'Reinstall requires a managed embedded installation.' >&2
+    exit 65
+  fi
+fi
+if [[ "$REINSTALL" -eq 1 ]]; then
   palworld_lifecycle_maybe_acquire "${_pw_original_args[@]}"
+elif [[ "$CHECK_ONLY" -eq 0 && "$PUBLIC_ONLY" -eq 0 ]]; then
+  if [[ "$managed" -eq 1 && "$own_update" -ne 1 ]]; then
+    echo 'Managed update requires its own lifecycle lock; refusing an outer transaction.' >&2
+    exit 65
+  fi
+  if [[ "$managed" -eq 0 && "$own_update" -eq 1 ]]; then
+    palworld_lifecycle_arm_legacy_update
+  fi
 fi
 
 installed_build() {
@@ -75,15 +120,30 @@ installed_build() {
 }
 
 remote_buildid() {
-  $DROP_PRIV "$STEAMCMD" +login anonymous +app_info_update 1 +app_info_print "$APP_ID" +quit 2>/dev/null \
-    | awk '
-      /"branches"/ {inbranches=1}
-      inbranches && /"public"/ {inpublic=1}
-      inpublic && /"buildid"/ {gsub(/"/, ""); print $2; exit}
-    '
+  local -a query_prefix=()
+  read -r -a query_prefix <<< "$DROP_PRIV"
+  palworld_public_build "$APP_ID" "${query_prefix[@]}" "$STEAMCMD"
 }
 
-current="$(installed_build --metadata-only 2>/dev/null || true)"
+if [[ "$PUBLIC_ONLY" -eq 1 ]]; then
+  if remote="$(remote_buildid)" && [[ "$remote" =~ ^[1-9][0-9]{0,19}$ ]]; then
+    printf '%s\n' "$remote"
+    exit 0
+  fi
+  echo "Could not determine remote buildid for Palworld." >&2
+  exit 1
+fi
+
+if [[ "$REINSTALL" -eq 1 ]]; then
+  current=""
+elif [[ "$managed" -eq 1 ]]; then
+  if ! current=$($DROP_PRIV env PYTHONPATH="$_pw_lc_helper${PYTHONPATH:+:$PYTHONPATH}" \
+    python3 -m palwarden_release_launch "$INSTALL_DIR" --build); then
+    exit 65
+  fi
+else
+  current="$(installed_build --metadata-only 2>/dev/null || true)"
+fi
 if ! remote="$(remote_buildid)" || [[ ! "$remote" =~ ^[1-9][0-9]{0,19}$ ]]; then
   palworld_notify error "update check failed: could not determine remote Steam buildid for app ${APP_ID}."
   echo "Could not determine remote buildid for app ${APP_ID}" >&2
@@ -91,7 +151,7 @@ if ! remote="$(remote_buildid)" || [[ ! "$remote" =~ ^[1-9][0-9]{0,19}$ ]]; then
 fi
 
 if [[ -n "$current" && "$current" == "$remote" ]] &&
-   { [[ "$CHECK_ONLY" -eq 1 ]] || installed_build --expected-build "$remote" >/dev/null; }; then
+   { [[ "$CHECK_ONLY" -eq 1 || "$managed" -eq 1 ]] || installed_build --expected-build "$remote" >/dev/null; }; then
   msg="no Palworld update available; buildid ${current} is current."
   echo "$msg"
   if [[ "$NOTIFY_NO_UPDATE" -eq 1 ]]; then
@@ -103,6 +163,23 @@ fi
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   echo "Palworld update available: local=${current:-unknown}, remote=${remote}."
   exit 10
+fi
+
+if [[ "$managed" -eq 1 ]]; then
+  managed_args=()
+  if [[ "$REINSTALL" -eq 1 ]]; then managed_args+=(--reinstall); else managed_args+=(--own-update); fi
+  if [[ "$REINSTALL" -eq 0 ]]; then
+    palworld_notify warning "Palworld update detected: local build \`${current:-unknown}\`, remote build \`${remote}\`. Staging the new release."
+    /usr/local/sbin/palworld-fps mark "Palworld update detected" --category update --details "local=${current:-unknown}; remote=${remote}" >/dev/null 2>&1 || true
+  fi
+  PYTHONPATH="$_pw_lc_helper${PYTHONPATH:+:$PYTHONPATH}" python3 -m palwarden_release_update \
+    "$INSTALL_DIR" --expected "$remote" --steamcmd "$STEAMCMD" --wait "$WAIT_SECONDS" \
+    --message="$NOTICE_MESSAGE" --startup-timeout "$STARTUP_TIMEOUT" "${managed_args[@]}"
+  if [[ "$REINSTALL" -eq 0 ]]; then
+    palworld_notify success "Palworld update complete: build \`${current:-unknown}\` → \`${remote}\`."
+    /usr/local/sbin/palworld-fps mark "Palworld update completed" --category update --details "local=${current:-unknown}; installed=${remote}" >/dev/null 2>&1 || true
+  fi
+  exit 0
 fi
 
 palworld_notify warning "Palworld update detected: local build \`${current:-unknown}\`, remote build \`${remote}\`. Starting graceful maintenance flow."

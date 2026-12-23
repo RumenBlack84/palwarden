@@ -12,6 +12,32 @@ release pipeline; this file is the curated, in-repo history.
 
 ## [Unreleased]
 
+### Added
+
+- Embedded servers can stage a clean reinstall of Steam's public build from
+  the dashboard or `palworld-reinstall`, without replacing the save mount.
+- Paired rollback restores a retained game release with its pinned world
+  backup. The dashboard and `palworld-rollback` preview the exact pair before
+  applying it. Ordinary save restores show available build provenance and
+  require a fresh confirmation for a known downgrade.
+
+### Changed
+
+- Embedded updates stage and verify the new build before stopping the running
+  game. A failed stage leaves the current release in place; an interrupted
+  cutover blocks normal startup when release or save state is uncertain.
+  Scheduled updates still run automatically and leave sleeping games asleep.
+
+### Upgrade notes
+
+- Keep the existing gamefiles, saves, backups, and ops mounts. Before the
+  first managed boot, keep a matched offline copy of all four. Allow space
+  for active and retained releases, a new stage, Steam cache, and backups.
+- Do not use a pre-managed Palwarden image on migrated mounts: it may open
+  current saves with stale binaries and cannot read new provenance-bearing
+  backups. See [the Docker upgrade guidance](docker/README.md#volumes) and
+  [paired rollback](docs/tools.md#palworld-rollback).
+
 ## [1.0.0] - 2026-12-18
 
 ### Removed
